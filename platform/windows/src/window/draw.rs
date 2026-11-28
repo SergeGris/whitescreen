@@ -103,15 +103,16 @@ pub(super) fn paint_foreground(state: &RefCell<State>, dc: HDC) {
         );
     }
 
-    let percent = format!("{}%", (s.session.brightness() * 100.0).round() as i32);
-    text(
-        dc,
-        s.chrome.brightness,
-        &percent,
-        s.fonts.caption,
-        s.palette.text_secondary,
-        DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
-    );
+    for meter in Meter::ALL {
+        text(
+            dc,
+            s.chrome.readout(*meter),
+            &meter.readout(&s.session),
+            s.fonts.caption,
+            s.palette.text_secondary,
+            DT_SINGLELINE | DT_VCENTER | DT_RIGHT,
+        );
+    }
 }
 
 /// Where an owner-drawn face goes, what it sits on, and which of its states
@@ -156,9 +157,16 @@ pub(super) fn draw_item(state: &RefCell<State>, item: &DRAWITEMSTRUCT) {
     }
 
     match control.kind {
+        // The second colour's swatch shows what it is set to, not what it
+        // was created with, and is never the "current" one: it is not a
+        // chip the screens are aimed at.
+        Kind::Swatch(_) if control.id == ID_SECOND_COLOR => {
+            draw_swatch(&s, &face, s.saved_second(), false)
+        }
         Kind::Swatch(color) => draw_swatch(&s, &face, color, s.aimed_color() == color),
         Kind::Push { accent } => draw_push(&s, &face, &control.label, accent),
         Kind::Check => draw_check(&s, &face, control, s.checked(control.id), None),
+        Kind::Radio => draw_radio(&s, &face, &control.label, s.checked(control.id)),
         Kind::Monitor => draw_check(
             &s,
             &face,
@@ -166,7 +174,7 @@ pub(super) fn draw_item(state: &RefCell<State>, item: &DRAWITEMSTRUCT) {
             s.checked(control.id),
             Some(s.monitor_swatch(control.id)),
         ),
-        Kind::Combo | Kind::Slider => {}
+        Kind::Combo | Kind::Slider(_) => {}
     }
 }
 
@@ -305,6 +313,62 @@ fn draw_check(s: &State, face: &Face, control: &Control, checked: bool, swatch: 
     }
 }
 
+/// One of a group where exactly one is on.
+///
+/// A ring with a dot in it rather than a ticked box, which is what Windows
+/// uses to say "one of these" as against "any of these" -- and the region's
+/// half is exactly one of five.
+fn draw_radio(s: &State, face: &Face, label: &str, checked: bool) {
+    let Face { dc, rect, hot, pressed, .. } = *face;
+    let size = s.px(metric::CHECKBOX);
+    let middle = (rect.top + rect.bottom) / 2;
+    let centre = (rect.left + size / 2, middle);
+    let outer = size / 2;
+
+    unsafe {
+        let (fill, stroke) = if checked {
+            (s.palette.accent_for(hot, pressed), s.palette.accent_for(hot, pressed))
+        } else {
+            (s.palette.control_for(hot, pressed), s.palette.control_stroke)
+        };
+        let pen = CreatePen(PS_SOLID, 1, colorref(stroke));
+        let brush = CreateSolidBrush(colorref(fill));
+        let old_pen = SelectObject(dc, pen.into());
+        let old_brush = SelectObject(dc, brush.into());
+        let _ = Ellipse(dc, centre.0 - outer, centre.1 - outer, centre.0 + outer, centre.1 + outer);
+        SelectObject(dc, old_brush);
+        let _ = DeleteObject(brush.into());
+
+        if checked {
+            // The dot, in whatever reads on the accent.
+            let core = (outer / 3).max(2);
+            let dot = CreateSolidBrush(colorref(s.palette.on_accent));
+            let dot_pen = CreatePen(PS_SOLID, 1, colorref(s.palette.on_accent));
+            let old_brush = SelectObject(dc, dot.into());
+            let discarded = SelectObject(dc, dot_pen.into());
+            let _ = Ellipse(dc, centre.0 - core, centre.1 - core, centre.0 + core, centre.1 + core);
+            SelectObject(dc, discarded);
+            SelectObject(dc, old_brush);
+            let _ = DeleteObject(dot_pen.into());
+            let _ = DeleteObject(dot.into());
+        }
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(pen.into());
+    }
+
+    text(
+        dc,
+        RECT { left: rect.left + size + s.px(10.0), ..rect },
+        label,
+        s.fonts.body,
+        s.palette.text,
+        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+    );
+    if face.focused {
+        focus_ring(dc, rect, s.px(RADIUS_CONTROL), &s.palette, face.surface);
+    }
+}
+
 /// One row of the drop-down, or its closed field.
 fn draw_combo_item(s: &State, item: &DRAWITEMSTRUCT) {
     let hwnd = item.hwndItem;
@@ -367,7 +431,7 @@ fn draw_combo_item(s: &State, item: &DRAWITEMSTRUCT) {
 /// The control stays a trackbar -- keyboard, accessibility, the lot -- and
 /// only its pixels change: a 4 px rail, accent up to the thumb, and a round
 /// thumb with an accent core, which is the Fluent slider.
-pub(super) fn draw_slider(state: &RefCell<State>, draw: *const NMCUSTOMDRAW) -> u32 {
+pub(super) fn draw_slider(state: &RefCell<State>, meter: Meter, draw: *const NMCUSTOMDRAW) -> u32 {
     let draw = unsafe { &*draw };
     if draw.dwDrawStage == CDDS_PREPAINT {
         return CDRF_NOTIFYITEMDRAW;
@@ -410,11 +474,7 @@ pub(super) fn draw_slider(state: &RefCell<State>, draw: *const NMCUSTOMDRAW) -> 
             } else {
                 // No thumb rectangle to be had: fall back to the value.
                 let span = (rail.right - rail.left).max(1);
-                let fraction = ((s.session.brightness() * 100.0).round() as i32 - BRIGHTNESS_MIN)
-                    .clamp(0, BRIGHTNESS_MAX - BRIGHTNESS_MIN)
-                    as f32
-                    / (BRIGHTNESS_MAX - BRIGHTNESS_MIN) as f32;
-                rail.left + (span as f32 * fraction) as i32
+                rail.left + (span as f32 * meter.fraction(&s.session)) as i32
             };
             let filled = RECT { right: edge, ..rail };
             if filled.right > filled.left {

@@ -12,6 +12,7 @@ use crate::monitor_label;
 use crate::monitor_list::{self, MonitorList};
 use crate::palette::Palette;
 use crate::screen_overlay::ScreenOverlay;
+use whitescreen_core::options;
 use whitescreen_core::settings::Settings;
 use crate::tile;
 
@@ -37,16 +38,19 @@ fn settings_path() -> std::path::PathBuf {
 /// reason -- so it says something the user would recognise.
 const IDLE_REASON: &str = "A color overlay is showing";
 
-/// Brightness bounds, as a percentage of the chosen colour.
+/// What the sliders offer. All three bounds are the core's, because
+/// `--brightness` and `--auto-hide` are held to the same ones and the
+/// Windows window has the same two controls: a slider that went somewhere
+/// the command line refused to go would be two different apps.
 ///
-/// The floor is not zero: a slider that can turn the screen black is a slider
-/// that can make the app look broken, and Black is a chip already.
-const BRIGHTNESS_MIN: f64 = 5.0;
-const BRIGHTNESS_MAX: f64 = 100.0;
-
-/// Longest auto-hide delay offered, in minutes. Four hours is well past any
-/// exerciser run; past that, leaving the screen lit is a deliberate choice.
-const AUTO_HIDE_MAX: f64 = 240.0;
+/// The brightness floor is not zero: a slider that can turn the screen black
+/// is a slider that can make the app look broken, and Black is a chip
+/// already. The auto-hide ceiling is four hours, well past any exerciser
+/// run; past that, leaving the screen lit is a deliberate choice, which is
+/// what 0 is for.
+const BRIGHTNESS_MIN: f64 = options::BRIGHTNESS_MIN_PERCENT;
+const BRIGHTNESS_MAX: f64 = options::BRIGHTNESS_MAX_PERCENT;
+const AUTO_HIDE_MAX: f64 = options::AUTO_HIDE_MAX_MINUTES as f64;
 
 fn build_status_bar(
     #[cfg(feature = "gamma")] gamma_icon:  &gtk::Image,

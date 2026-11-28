@@ -20,6 +20,8 @@
 
 mod draw;
 mod layout;
+#[cfg(test)]
+mod smoke;
 
 use std::cell::RefCell;
 
@@ -56,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use whitescreen_core::{Fill, Pattern, Rgba, Side, kelvin, listing, options};
+use whitescreen_core::{Fill, Pattern, Rgba, Side, kelvin, listing, options, queue};
 
 use crate::icon::Icons;
 use crate::paint::colorref;
@@ -94,17 +96,26 @@ const ID_CYCLE: usize = 220;
 const ID_PER_MONITOR: usize = 221;
 
 const ID_APPLIES_TO: usize = 230;
-
-const ID_BRIGHTNESS: usize = 240;
-
+const ID_SIDE_FIRST: usize = 250;
+const ID_SIDE_LAST: usize = 254;
+const ID_SECOND: usize = 255;
+const ID_SECOND_COLOR: usize = 256;
+const ID_METER_FIRST: usize = 260;
 const ID_MONITOR_FIRST: usize = 300;
 
-/// The slider's range, in whole percent. The bounds are the core's, where
-/// `--brightness` reads them too: a slider that went somewhere the command
-/// line refused to go would be two different apps.
-const BRIGHTNESS_MIN: i32 = options::BRIGHTNESS_MIN_PERCENT as i32;
+/// Which halves a region can cover, in the order the GTK build offers them.
+const SIDES: &[(&str, Side)] = &[
+    ("Full", Side::Full),
+    ("Left", Side::Left),
+    ("Right", Side::Right),
+    ("Top", Side::Top),
+    ("Bottom", Side::Bottom),
+];
 
-const BRIGHTNESS_MAX: i32 = options::BRIGHTNESS_MAX_PERCENT as i32;
+/// What the other half of a region takes when the second colour is switched
+/// on without one having been chosen. Mid grey, as in the GTK build: a
+/// neutral to judge a colour against.
+const DEFAULT_SECOND: Rgba = Rgba::new(128, 128, 128);
 
 /// The preset colours, in the order the GTK build shows them.
 const CHIPS: &[(&str, Rgba)] = &[
@@ -126,6 +137,109 @@ const FILLS: &[(&str, Pattern)] = &[
 
 const CLASS_NAME: PCWSTR = w!("WhiteScreenControl");
 
+/// A quantity a slider edits.
+///
+/// Three of them, and one implementation: a slider is a range of whole
+/// steps, a position read out of the session, and a way of putting a
+/// position back. Writing that once is also what keeps the three consistent
+/// -- the same channel, the same thumb, the same readout to the right of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meter {
+    /// Per cent of full output.
+    Brightness,
+    /// Seconds on each cycle step, in halves: the step the GTK spinner
+    /// moves by, so the two offer the same values.
+    Interval,
+    /// Minutes before the overlays take themselves down; 0 is never.
+    AutoHide,
+}
+
+impl Meter {
+    /// Every meter, in the order the window shows them.
+    const ALL: &'static [Meter] = &[Meter::Brightness, Meter::Interval, Meter::AutoHide];
+
+    fn id(self) -> usize {
+        ID_METER_FIRST + Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+
+    /// Its place in `ALL`, which is how the readout rectangles are keyed.
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|m| *m == self).unwrap_or(0)
+    }
+
+    fn from_id(id: usize) -> Option<Self> {
+        id.checked_sub(ID_METER_FIRST).and_then(|at| Self::ALL.get(at)).copied()
+    }
+
+    /// The label to the left of it.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Brightness => "Brightness",
+            Self::Interval => "Seconds",
+            Self::AutoHide => "Auto-hide",
+        }
+    }
+
+    /// The trackbar's range, in whole positions.
+    fn range(self) -> (i32, i32) {
+        match self {
+            Self::Brightness => {
+                (options::BRIGHTNESS_MIN_PERCENT as i32, options::BRIGHTNESS_MAX_PERCENT as i32)
+            }
+            // Halves of a second, so position 1 is the floor the core sets.
+            Self::Interval => (
+                (queue::INTERVAL_MIN / queue::INTERVAL_STEP).round() as i32,
+                (queue::INTERVAL_MAX / queue::INTERVAL_STEP).round() as i32,
+            ),
+            // Zero is a position of its own: "never", which is why this one
+            // starts there rather than at a floor.
+            Self::AutoHide => (0, options::AUTO_HIDE_MAX_MINUTES as i32),
+        }
+    }
+
+    /// Where the thumb sits for what the session currently holds.
+    fn position(self, session: &Session) -> i32 {
+        let (min, max) = self.range();
+        let raw = match self {
+            Self::Brightness => (session.brightness() * 100.0).round() as i32,
+            Self::Interval => (session.interval() / queue::INTERVAL_STEP).round() as i32,
+            Self::AutoHide => session.auto_hide().unwrap_or(0) as i32,
+        };
+        raw.clamp(min, max)
+    }
+
+    /// Put a dragged position back into the session.
+    fn apply(self, session: &mut Session, position: i32) {
+        match self {
+            Self::Brightness => session.set_brightness(position as f32 / 100.0),
+            Self::Interval => session.set_interval(f64::from(position) * queue::INTERVAL_STEP),
+            Self::AutoHide => {
+                session.set_auto_hide((position > 0).then_some(position.unsigned_abs()))
+            }
+        }
+    }
+
+    /// What the number to the right of it says.
+    fn readout(self, session: &Session) -> String {
+        match self {
+            Self::Brightness => format!("{}%", self.position(session)),
+            Self::Interval => format!("{:.1} s", session.interval()),
+            Self::AutoHide => match session.auto_hide() {
+                Some(minutes) => format!("{minutes} min"),
+                // Not "0 min", which reads as "immediately".
+                None => "Never".to_string(),
+            },
+        }
+    }
+
+    /// How far along its range the thumb is, for the filled part of the rail.
+    fn fraction(self, session: &Session) -> f32 {
+        let (min, max) = self.range();
+        let span = (max - min).max(1) as f32;
+        (self.position(session) - min) as f32 / span
+    }
+}
+
 /// What a control is, which decides how it draws and what a click means.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -135,12 +249,14 @@ enum Kind {
     Push { accent: bool },
     /// A checkbox. Its state is the session's, not the control's.
     Check,
+    /// One of a group where exactly one is on: the region's half.
+    Radio,
     /// A monitor row: a checkbox carrying that screen's colour.
     Monitor,
     /// The one drop-down.
     Combo,
-    /// The brightness trackbar.
-    Slider,
+    /// A trackbar, and the quantity it edits.
+    Slider(Meter),
 }
 
 /// A control, and what it is for.
@@ -176,6 +292,10 @@ struct State {
     natural: i32,
     /// Handed to the themed children that ask what they are sitting on.
     card_brush: HBRUSH,
+    /// The colour the second-colour swatch shows, kept while that switch is
+    /// off so that turning it back on comes back to the colour last chosen
+    /// rather than to the default.
+    second: Rgba,
 }
 
 impl State {
@@ -197,6 +317,10 @@ impl State {
             id if (ID_FILL_FIRST..=ID_FILL_LAST).contains(&id) => FILLS
                 .get(id - ID_FILL_FIRST)
                 .is_some_and(|(_, pattern)| *pattern == self.session.fill().pattern()),
+            id if (ID_SIDE_FIRST..=ID_SIDE_LAST).contains(&id) => {
+                SIDES.get(id - ID_SIDE_FIRST).is_some_and(|(_, side)| *side == self.region_side())
+            }
+            ID_SECOND => self.second_color().is_some(),
             id if id >= ID_MONITOR_FIRST => {
                 self.monitor_key(id).is_some_and(|key| selected(self.session.selection(), &key))
             }
@@ -236,6 +360,32 @@ impl State {
         match screen {
             Some(m) if m.width > 0 && m.height > 0 => (m.width as f32, m.height as f32),
             _ => (16.0, 9.0),
+        }
+    }
+
+    /// What the second-colour swatch shows: the colour in force if there is
+    /// one, and otherwise the last one chosen.
+    fn saved_second(&self) -> Rgba {
+        self.second_color().unwrap_or(self.second)
+    }
+
+    /// Which half the region mode covers.
+    ///
+    /// A fill that is not a region has no half of its own, so the control
+    /// shows Full: that is what switching the mode on would give.
+    fn region_side(&self) -> Side {
+        match self.session.fill() {
+            Fill::Region { side, .. } => side,
+            _ => Side::Full,
+        }
+    }
+
+    /// The colour the other half takes, or `None` to leave it clear -- which
+    /// shows the desktop through it, and is the point of the half modes.
+    fn second_color(&self) -> Option<Rgba> {
+        match self.session.fill() {
+            Fill::Region { rest, .. } => rest,
+            _ => None,
         }
     }
 
@@ -295,34 +445,59 @@ impl ControlWindow {
             palette,
             chrome: Chrome::default(),
             natural: 0,
+            second: DEFAULT_SECOND,
         })));
 
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                CLASS_NAME,
-                w!("White Screen"),
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                980,
-                900,
-                None,
-                None,
-                Some(instance()?),
-                Some(state.cast()),
-            )?
+        // From here on every failure has to put the state box back, or the
+        // error path leaks what the success path would have owned. The
+        // window itself becomes owned by `Self`, whose `Drop` destroys it,
+        // as soon as there is a `Self` to own it.
+        let created = (|| {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    CLASS_NAME,
+                    w!("White Screen"),
+                    WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    980,
+                    900,
+                    None,
+                    None,
+                    Some(instance()?),
+                    Some(state.cast()),
+                )?
+            };
+            let icons = Icons::attach(hwnd, palette.accent);
+            let window = Self { hwnd, state, _icons: icons };
+            // A failure here destroys the window, because `window` is
+            // dropped on the way out.
+            window.build_controls()?;
+            Ok(window)
+        })();
+
+        let window = match created {
+            Ok(window) => window,
+            Err(e) => {
+                // Safety: nothing took ownership of the box, so this is the
+                // only pointer to it.
+                let orphan = unsafe { Box::from_raw(state) };
+                let brush = orphan.borrow().card_brush;
+                if !brush.is_invalid() {
+                    let _ = unsafe { DeleteObject(brush.into()) };
+                }
+                return Err(e);
+            }
         };
 
-        let icons = Icons::attach(hwnd, palette.accent);
-        let window = Self { hwnd, state, _icons: icons };
-        window.build_controls()?;
         // Fonts, palette, chrome and layout all depend on the DPI of the
         // monitor the window actually landed on.
-        reload(hwnd, unsafe { &*state }, Some(unsafe { GetDpiForWindow(hwnd) }.max(96)));
+        let dpi = unsafe { GetDpiForWindow(window.hwnd) }.max(96);
+        reload(window.hwnd, unsafe { &*state }, Some(dpi));
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = UpdateWindow(hwnd);
+            let _ = ShowWindow(window.hwnd, SW_SHOW);
+            let _ = UpdateWindow(window.hwnd);
         }
         Ok(window)
     }
@@ -399,11 +574,20 @@ impl ControlWindow {
         for (i, (name, _)) in FILLS.iter().enumerate() {
             controls.push(self.spawn(name, ID_FILL_FIRST + i, Kind::Check)?);
         }
+        // The region details. Shown only while that mode is on, which is
+        // what the GTK build's revealer does.
+        for (i, (name, _)) in SIDES.iter().enumerate() {
+            controls.push(self.spawn(name, ID_SIDE_FIRST + i, Kind::Radio)?);
+        }
+        controls.push(self.spawn("Second color", ID_SECOND, Kind::Check)?);
+        controls.push(self.spawn("", ID_SECOND_COLOR, Kind::Swatch(DEFAULT_SECOND))?);
 
         controls.push(self.spawn("Cycle while an overlay is up", ID_CYCLE, Kind::Check)?);
         controls.push(self.spawn("Per-monitor colors", ID_PER_MONITOR, Kind::Check)?);
         controls.push(self.spawn("", ID_APPLIES_TO, Kind::Combo)?);
-        controls.push(self.spawn("Brightness", ID_BRIGHTNESS, Kind::Slider)?);
+        for meter in Meter::ALL {
+            controls.push(self.spawn(meter.label(), meter.id(), Kind::Slider(*meter))?);
+        }
 
         cell.borrow_mut().controls = controls;
         fill_monitor_list(self.hwnd, cell)?;
@@ -421,20 +605,21 @@ impl ControlWindow {
     fn sync_controls(&self) {
         let cell = unsafe { &*self.state };
         let state = cell.borrow();
-        if let Some(slider) = state.control(ID_BRIGHTNESS) {
-            let percent = (state.session.brightness() * 100.0).round() as i32;
+        for control in &state.controls {
+            let Kind::Slider(meter) = control.kind else { continue };
+            let (min, max) = meter.range();
             unsafe {
                 SendMessageW(
-                    slider.hwnd,
+                    control.hwnd,
                     TBM_SETRANGE,
                     Some(WPARAM(1)),
-                    Some(LPARAM(((BRIGHTNESS_MAX << 16) | BRIGHTNESS_MIN) as isize)),
+                    Some(LPARAM(((max << 16) | min) as isize)),
                 );
                 SendMessageW(
-                    slider.hwnd,
+                    control.hwnd,
                     TBM_SETPOS,
                     Some(WPARAM(1)),
-                    Some(LPARAM(percent.clamp(BRIGHTNESS_MIN, BRIGHTNESS_MAX) as isize)),
+                    Some(LPARAM(meter.position(&state.session) as isize)),
                 );
             }
         }
@@ -467,7 +652,7 @@ fn spawn(
                 | CBS_HASSTRINGS as u32
                 | WS_VSCROLL.0,
         ),
-        Kind::Slider => (
+        Kind::Slider(_) => (
             TRACKBAR_CLASSW,
             // No tick marks, and the parent paints the background, so
             // the trackbar sits on the card rather than on grey.
@@ -498,7 +683,7 @@ fn spawn(
 
     // Hot-tracking: a Win32 button does not report it for an
     // owner-drawn face, so each one watches its own pointer.
-    if !matches!(kind, Kind::Combo | Kind::Slider) {
+    if !matches!(kind, Kind::Combo | Kind::Slider(_)) {
         let _ = unsafe { SetWindowSubclass(hwnd, Some(hover_proc), id, state) };
     }
     // Everything lives in a card except the commands at the foot.
@@ -848,9 +1033,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_NOTIFY => {
             let header = lparam.0 as *const NMHDR;
             if unsafe { (*header).code } == NM_CUSTOMDRAW
-                && unsafe { (*header).idFrom } == ID_BRIGHTNESS
+                && let Some(meter) = Meter::from_id(unsafe { (*header).idFrom })
             {
-                return LRESULT(draw_slider(state, lparam.0 as *const NMCUSTOMDRAW) as isize);
+                return LRESULT(draw_slider(state, meter, lparam.0 as *const NMCUSTOMDRAW) as isize);
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -867,27 +1052,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(s.card_brush.0 as isize)
         }
+        // A slider was dragged. Which one is in lParam: the trackbar's own
+        // handle, which is the only reliable way to tell three of them
+        // apart -- a scroll notification carries no control id.
         WM_HSCROLL => {
-            let (preview, readout, rows) = {
+            let bar = HWND(lparam.0 as *mut _);
+            let (meter, preview, readout, rows) = {
                 let Ok(mut s) = state.try_borrow_mut() else {
                     return LRESULT(0);
                 };
-                if let Some(slider) = s.control(ID_BRIGHTNESS) {
-                    let pos = unsafe { SendMessageW(slider.hwnd, TBM_GETPOS, None, None) }.0;
-                    s.session.set_brightness(pos as f32 / 100.0);
-                }
+                let Some(meter) = s.controls.iter().find_map(|c| match c.kind {
+                    Kind::Slider(meter) if c.hwnd == bar => Some(meter),
+                    _ => None,
+                }) else {
+                    return LRESULT(0);
+                };
+                let position = unsafe { SendMessageW(bar, TBM_GETPOS, None, None) }.0 as i32;
+                meter.apply(&mut s.session, position);
+
                 let rows: Vec<HWND> =
                     s.controls.iter().filter(|c| c.kind == Kind::Monitor).map(|c| c.hwnd).collect();
-                (s.chrome.preview, s.chrome.brightness, rows)
+                (meter, s.chrome.preview, s.chrome.readout(meter), rows)
             };
-            // What brightness actually changed -- the preview, the readout
-            // and the swatch on each monitor row -- rather than the whole
-            // window once per mouse move.
+            // Only what the drag actually changed, rather than the whole
+            // window once per mouse move. Brightness reaches the preview
+            // and every monitor swatch; the other two reach their own
+            // number and nothing else.
             unsafe {
-                let _ = InvalidateRect(Some(hwnd), Some(&raw const preview), false);
                 let _ = InvalidateRect(Some(hwnd), Some(&raw const readout), true);
-                for row in rows {
-                    let _ = InvalidateRect(Some(row), None, false);
+                if meter == Meter::Brightness {
+                    let _ = InvalidateRect(Some(hwnd), Some(&raw const preview), false);
+                    for row in rows {
+                        let _ = InvalidateRect(Some(row), None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -1002,6 +1199,27 @@ fn command(hwnd: HWND, state: &RefCell<State>, id: usize) {
     // The colour dialog is modal and pumps messages of its own, so no
     // borrow of the state may be held while it is up: a repaint arriving
     // mid-dialog would be the second borrow.
+    // The second colour's swatch opens the picker for it rather than for
+    // the screens, so it goes before the aimed-colour path below.
+    if id == ID_SECOND_COLOR {
+        let (current, custom) = {
+            let Ok(s) = state.try_borrow() else { return };
+            (s.saved_second(), s.session.custom_color())
+        };
+        if let Some(picked) = choose_color(hwnd, current, custom)
+            && let Ok(mut s) = state.try_borrow_mut()
+        {
+            let side = s.region_side();
+            s.second = picked;
+            s.session.set_fill(Fill::Region { side, rest: Some(picked) });
+        }
+        // The region row may have appeared, so the window is laid out
+        // again rather than merely repainted.
+        layout::place(hwnd, state);
+        refresh(hwnd);
+        return;
+    }
+
     if id == ID_CHIP_LAST {
         let (current, custom) = {
             let Ok(s) = state.try_borrow() else { return };
@@ -1051,6 +1269,25 @@ fn command(hwnd: HWND, state: &RefCell<State>, id: usize) {
                 let on = !s.session.per_monitor_colors();
                 s.session.set_per_monitor_colors(on);
             }
+            // The region's half. A radio group, so clicking the one that
+            // is already on is not a toggle: there is always a half.
+            id if (ID_SIDE_FIRST..=ID_SIDE_LAST).contains(&id) => {
+                if let Some((_, side)) = SIDES.get(id - ID_SIDE_FIRST) {
+                    let rest = s.second_color();
+                    s.session.set_fill(Fill::Region { side: *side, rest });
+                }
+            }
+            ID_SECOND => {
+                // Off means the other half is left clear. On means a
+                // colour, and the one it starts with is whatever the
+                // swatch is showing.
+                let side = s.region_side();
+                let rest = match s.second_color() {
+                    Some(_) => None,
+                    None => Some(s.saved_second()),
+                };
+                s.session.set_fill(Fill::Region { side, rest });
+            }
             id if (ID_FILL_FIRST..=ID_FILL_LAST).contains(&id) => {
                 if let Some((_, pattern)) = FILLS.get(id - ID_FILL_FIRST) {
                     // The region half and its second colour are the region
@@ -1076,6 +1313,11 @@ fn command(hwnd: HWND, state: &RefCell<State>, id: usize) {
             id if id >= ID_MONITOR_FIRST => toggle_monitor(s, id),
             _ => {}
         }
+    }
+    // Switching the region mode on or off adds or removes a row, so the
+    // cards change height: laid out again rather than merely repainted.
+    if (ID_FILL_FIRST..=ID_FILL_LAST).contains(&id) {
+        layout::place(hwnd, state);
     }
     refresh(hwnd);
 }

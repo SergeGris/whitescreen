@@ -9,9 +9,12 @@
 //! Nothing here paints. `layout` leaves a `Chrome` behind -- the card
 //! rectangles, the labels, the preview -- and `draw` works from that.
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{GetDC, HFONT, ReleaseDC};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, MoveWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, MoveWindow, SW_HIDE, SW_SHOW, ShowWindow,
+};
 
 use super::*;
 use crate::theme::text_width;
@@ -81,8 +84,16 @@ pub(super) struct Chrome {
     pub(super) preview: RECT,
     pub(super) cards: Vec<RECT>,
     pub(super) labels: Vec<Label>,
-    /// The brightness readout, whose text comes from the session.
-    pub(super) brightness: RECT,
+    /// Where each slider's number goes, in `Meter::ALL` order. The text
+    /// comes from the session as it is painted.
+    pub(super) readouts: [RECT; Meter::ALL.len()],
+}
+
+impl Chrome {
+    /// Where one slider's number goes.
+    pub(super) fn readout(&self, meter: Meter) -> RECT {
+        self.readouts[meter.index()]
+    }
 }
 
 /// A vertical cursor: the layout is columns of rows, and this hands them out.
@@ -114,6 +125,35 @@ pub(super) fn inset(rect: RECT, by: i32) -> RECT {
         right: rect.right - by,
         bottom: rect.bottom - by,
     }
+}
+
+/// Lay out one slider: its caption, the trackbar, and the number.
+///
+/// Always in that order and always the same widths, which is what makes
+/// three sliders read as one kind of control rather than three.
+fn meter_row(
+    s: &State,
+    column: &mut Stack,
+    chrome: &mut Chrome,
+    moves: &mut Vec<(HWND, RECT)>,
+    meter: Meter,
+    label_w: i32,
+    row: i32,
+) {
+    let line = column.row(row, 0);
+    let (caption, rest) = split(line, label_w, s.px(4.0));
+    chrome.labels.push(Label {
+        rect: caption,
+        text: meter.label().to_string(),
+        role: Role::Caption,
+    });
+    // Wide enough for "Never", the longest thing any of the three says.
+    let readout = s.px(52.0);
+    let (slider, value) = split(rest, (rest.right - rest.left - readout).max(s.px(80.0)), 0);
+    if let Some(control) = s.control(meter.id()) {
+        moves.push((control.hwnd, slider));
+    }
+    chrome.readouts[meter.index()] = value;
 }
 
 /// How wide a checkbox has to be for a label `text` pixels wide: the box,
@@ -279,8 +319,14 @@ pub(super) fn place(hwnd: HWND, state: &RefCell<State>) {
 
         // "Applies to" and the per-monitor switch share a row.
         let aim_row = column.row(row, row_gap);
-        let label_w = measure("Applies to", s.fonts.caption)
-            .max(measure("Brightness", s.fonts.caption))
+        // One column for every caption that labels a field, so that the
+        // controls to the right of them line up.
+        let label_w = Meter::ALL
+            .iter()
+            .map(|meter| measure(meter.label(), s.fonts.caption))
+            .chain(std::iter::once(measure("Applies to", s.fonts.caption)))
+            .max()
+            .unwrap_or(0)
             + px(12.0);
         let (aim_label, rest) = split(aim_row, label_w, px(4.0));
         chrome.labels.push(Label {
@@ -298,23 +344,14 @@ pub(super) fn place(hwnd: HWND, state: &RefCell<State>) {
             moves.push((control.hwnd, per_monitor));
         }
 
-        // Brightness: the label, the slider, the readout.
-        let bright_row = column.row(row, 0);
-        let (bright_label, rest) = split(bright_row, label_w, px(4.0));
-        chrome.labels.push(Label {
-            rect: bright_label,
-            text: "Brightness".to_string(),
-            role: Role::Caption,
-        });
-        let readout = px(44.0);
-        let (slider, value) = split(rest, (rest.right - rest.left - readout).max(px(80.0)), 0);
-        if let Some(control) = s.control(ID_BRIGHTNESS) {
-            moves.push((control.hwnd, slider));
-        }
-        chrome.brightness = value;
+        // Brightness, the one meter that belongs to colour; the cycle's two
+        // are in the Session card.
+        meter_row(&s, &mut column, &mut chrome, &mut moves, Meter::Brightness, label_w, row);
 
-        // Pattern.
-        let pattern_card = page.row(card_pad * 2 + heading + row, gap);
+        // Pattern, with a second row while the region mode is on.
+        let region_on = s.session.fill().pattern() == Pattern::Region;
+        let pattern_rows = if region_on { 2 } else { 1 };
+        let pattern_card = page.row(card_pad * 2 + heading + pattern_rows * row, gap);
         chrome.cards.push(pattern_card);
         let mut column = Stack {
             x: pattern_card.left + card_pad,
@@ -335,8 +372,52 @@ pub(super) fn place(hwnd: HWND, state: &RefCell<State>) {
             left += width + gap;
         }
 
-        // Session.
-        let session_card = page.row(card_pad * 2 + heading + row, gap);
+        // The region details, on a row of their own and only while that
+        // mode is on: the five halves, then the second colour.
+        if region_on {
+            let sides = column.row(row, 0);
+            let mut left = sides.left;
+            for control in
+                s.controls.iter().filter(|c| (ID_SIDE_FIRST..=ID_SIDE_LAST).contains(&c.id))
+            {
+                let width = check_width(&s, measure(&control.label, s.fonts.body));
+                moves.push((control.hwnd, RECT { left, right: left + width, ..sides }));
+                left += width + gap;
+            }
+            if let Some(control) = s.control(ID_SECOND) {
+                let width = check_width(&s, measure(&control.label, s.fonts.body));
+                moves.push((control.hwnd, RECT { left, right: left + width, ..sides }));
+                left += width + px(4.0);
+            }
+            if let Some(control) = s.control(ID_SECOND_COLOR) {
+                let middle = (sides.top + sides.bottom) / 2;
+                let height = px(metric::CHIP_H).min(sides.bottom - sides.top);
+                moves.push((
+                    control.hwnd,
+                    RECT {
+                        left,
+                        right: left + px(metric::CHIP_W),
+                        top: middle - height / 2,
+                        bottom: middle + height / 2,
+                    },
+                ));
+            }
+        }
+        // A control that is merely moved off the row is still a tab stop
+        // and still paints, so the ones the region row owns are hidden
+        // outright when it is not shown.
+        for control in s.controls.iter().filter(|c| {
+            (ID_SIDE_FIRST..=ID_SIDE_LAST).contains(&c.id)
+                || c.id == ID_SECOND
+                || c.id == ID_SECOND_COLOR
+        }) {
+            unsafe {
+                let _ = ShowWindow(control.hwnd, if region_on { SW_SHOW } else { SW_HIDE });
+            }
+        }
+
+        // Session: the two switches, then the cycle's two meters.
+        let session_card = page.row(card_pad * 2 + heading + row * 3 + row_gap, gap);
         chrome.cards.push(session_card);
         let mut column = Stack {
             x: session_card.left + card_pad,
@@ -348,7 +429,7 @@ pub(super) fn place(hwnd: HWND, state: &RefCell<State>) {
             text: "Session".to_string(),
             role: Role::Heading,
         });
-        let switches = column.row(row, 0);
+        let switches = column.row(row, row_gap);
         let mut left = switches.left;
         for id in [ID_CYCLE, ID_IDENTIFY] {
             let Some(control) = s.control(id) else {
@@ -358,6 +439,10 @@ pub(super) fn place(hwnd: HWND, state: &RefCell<State>) {
             moves.push((control.hwnd, RECT { left, right: left + width, ..switches }));
             left += width + gap * 2;
         }
+        // How long each step lasts, and when to give up and take the
+        // overlays down. Both were command-line-only until now.
+        meter_row(&s, &mut column, &mut chrome, &mut moves, Meter::Interval, label_w, row);
+        meter_row(&s, &mut column, &mut chrome, &mut moves, Meter::AutoHide, label_w, row);
 
         // The commands go at the foot of the window, right-aligned, with
         // the default action last: the Windows order.

@@ -19,6 +19,14 @@
 pub const BRIGHTNESS_MIN_PERCENT: f64 = 5.0;
 pub const BRIGHTNESS_MAX_PERCENT: f64 = 100.0;
 
+/// The longest `--auto-hide` a control will offer, in minutes.
+///
+/// Four hours. Not a limit on what the flag accepts -- a script may ask for
+/// a day and get it -- but a window needs a top end for its control, and
+/// past this the setting stops meaning "take it down when I have wandered
+/// off" and starts meaning "leave it up", which is what 0 is for.
+pub const AUTO_HIDE_MAX_MINUTES: u32 = 240;
+
 /// Whether a percentage is one the app will take.
 ///
 /// Refused rather than clamped, so that whoever typed it hears about it:
