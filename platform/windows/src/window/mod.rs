@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use whitescreen_core::{Fill, Pattern, Rgba, Side, kelvin, listing, options, queue};
+use whitescreen_core::{Fill, Pattern, Rgba, Side, kelvin, options, queue};
 
 use crate::icon::Icons;
 use crate::paint::colorref;
@@ -739,7 +739,9 @@ fn spawn(
 /// One row per attached monitor, and the drop-down to match.
 fn fill_monitor_list(hwnd: HWND, cell: &RefCell<State>) -> windows::core::Result<()> {
     let screens: Vec<_> = cell.borrow().session.screens().to_vec();
-    let labels = screen_labels(&screens);
+    // The session's labels, not the window's own: the Identify badge
+    // shows the same ones, and two names for one screen would defeat it.
+    let labels = cell.borrow().session.screen_labels();
 
     let mut created = Vec::new();
     for (i, (screen, label)) in screens.iter().zip(&labels).enumerate() {
@@ -811,16 +813,6 @@ fn rebuild_queue_strip(hwnd: HWND, cell: &RefCell<State>) {
     reload(hwnd, cell, None);
 }
 
-/// What to call each screen in the window.
-///
-/// The name the monitor reports, made unique: two of the same model report
-/// the same name, and a list offering "DELL U2415" twice is one nobody can
-/// choose from. The *key* is untouched -- it is what the settings file and
-/// `--monitor` use, and it is already unique.
-fn screen_labels(screens: &[crate::Monitor]) -> Vec<String> {
-    listing::unique(screens.iter().map(|m| m.label().to_string()))
-}
-
 /// Rebuild the window's idea of what is plugged in.
 ///
 /// `WM_DISPLAYCHANGE` is the only warning a window gets, and the rows carry
@@ -869,7 +861,7 @@ fn sync_applies_to(cell: &RefCell<State>) {
         SendMessageW(combo.hwnd, CB_RESETCONTENT, None, None);
     }
     let mut names = vec!["All monitors".to_string()];
-    names.extend(screen_labels(state.session.screens()));
+    names.extend(state.session.screen_labels());
     for name in &names {
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {

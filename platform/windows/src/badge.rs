@@ -1,5 +1,11 @@
 //! The Identify badge: a monitor's own name, on that monitor.
 //!
+//! The same two lines the window's own monitor rows carry -- the name the
+//! screen reports over the socket it is plugged into -- because the point of
+//! Identify is to map what is in front of you onto what is in the list, and
+//! two different names for one screen would defeat it. The GTK build's badge
+//! shows its connector over its model for the same reason.
+//!
 //! The counterpart of the GTK build's `MonitorLabel`, and it exists for the
 //! same reason: once several screens are covered in colour there is nothing
 //! left to tell them apart, so the name has to appear on the glass itself.
@@ -20,17 +26,17 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    GetTextExtentPoint32W, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT, DT_LEFT, DT_SINGLELINE, DT_TOP,
+    DT_LEFT, DT_SINGLELINE, DT_TOP, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL,
+    FW_SEMIBOLD, FillRect, GetTextExtentPoint32W, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HWND_TOPMOST, LWA_COLORKEY, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DESTROY,
-    WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GetWindowLongPtrW, HWND_TOPMOST, LWA_COLORKEY, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_DESTROY, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -75,12 +81,12 @@ pub struct Badge {
 
 impl Badge {
     /// Build the badge for `monitor`, hidden.
-    pub fn new(monitor: &Monitor) -> windows::core::Result<Self> {
+    pub fn new(monitor: &Monitor, label: &str) -> windows::core::Result<Self> {
         register_class()?;
 
         let state = Box::into_raw(Box::new(RefCell::new(State {
-            title: wide(&monitor.key),
-            subtitle: wide(&monitor.name),
+            title: wide(label),
+            subtitle: wide(&monitor.detail()),
             scale: monitor.scale,
         })));
 
@@ -122,10 +128,10 @@ impl Badge {
     ///
     /// Sized to its text every time rather than once: a monitor can be
     /// renamed by a driver update, and the badge is rebuilt on a hot-plug.
-    pub fn show(&self, monitor: &Monitor) -> windows::core::Result<()> {
+    pub fn show(&self, monitor: &Monitor, label: &str) -> windows::core::Result<()> {
         self.with_state(|s| {
-            s.title = wide(&monitor.key);
-            s.subtitle = wide(&monitor.name);
+            s.title = wide(label);
+            s.subtitle = wide(&monitor.detail());
             s.scale = monitor.scale;
         });
 
@@ -262,12 +268,7 @@ fn register_class() -> windows::core::Result<()> {
     result
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<State>;
     if state.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -313,10 +314,9 @@ fn draw(dc: HDC, bounds: RECT, state: &State) {
         let pad = (PAD as f32 * state.scale) as i32;
         let mut y = bounds.top + pad;
 
-        for (text, pt, colour) in [
-            (&state.title, TITLE_PT, FOREGROUND),
-            (&state.subtitle, SUBTITLE_PT, DIM),
-        ] {
+        for (text, pt, colour) in
+            [(&state.title, TITLE_PT, FOREGROUND), (&state.subtitle, SUBTITLE_PT, DIM)]
+        {
             if text.len() <= 1 {
                 continue;
             }

@@ -24,20 +24,18 @@
 use std::cell::RefCell;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT,
-};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RWIN,
+    VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_COLORKEY, LoadCursorW,
-    LWA_ALPHA, RegisterClassW, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
-    SetLayeredWindowAttributes,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, WM_DESTROY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LWA_COLORKEY, LoadCursorW,
+    RegisterClassW, SW_HIDE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -177,12 +175,7 @@ impl Overlay {
         let hole = matches!(fill, Fill::Region { rest: None, .. });
         unsafe {
             if hole {
-                SetLayeredWindowAttributes(
-                    self.hwnd,
-                    colorref(TRANSPARENT_KEY),
-                    0,
-                    LWA_COLORKEY,
-                )
+                SetLayeredWindowAttributes(self.hwnd, colorref(TRANSPARENT_KEY), 0, LWA_COLORKEY)
             } else {
                 // Opaque, and no key colour in force.
                 SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA)
@@ -304,12 +297,7 @@ fn register_class() -> windows::core::Result<()> {
     result
 }
 
-unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<State>;
     if state.is_null() {
         // Before SetWindowLongPtrW, or after Drop cleared it.
@@ -381,13 +369,15 @@ fn shortcut(key: WPARAM) -> Option<OverlayEvent> {
     if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } >= 0 {
         return None;
     }
+    // By name rather than by code: a hex literal with the name in a comment
+    // beside it is a comment that can go out of date, and these are the keys
+    // the GTK build binds.
+    const N: u16 = b'N' as u16;
+    const P: u16 = b'P' as u16;
     match key.0 as u16 {
-        // VK_RIGHT, VK_DOWN, 'N'
-        0x27 | 0x28 | 0x4E => Some(OverlayEvent::Next),
-        // VK_LEFT, VK_UP, 'P'
-        0x25 | 0x26 | 0x50 => Some(OverlayEvent::Previous),
-        // VK_SPACE
-        0x20 => Some(OverlayEvent::TogglePause),
+        v if v == VK_RIGHT.0 || v == VK_DOWN.0 || v == N => Some(OverlayEvent::Next),
+        v if v == VK_LEFT.0 || v == VK_UP.0 || v == P => Some(OverlayEvent::Previous),
+        v if v == VK_SPACE.0 => Some(OverlayEvent::TogglePause),
         _ => None,
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use whitescreen_core::queue::{self, DEFAULT, Steps};
 use whitescreen_core::settings::Settings;
-use whitescreen_core::{Fill, Pattern, Rgba, Side, glob};
+use whitescreen_core::{Fill, Pattern, Rgba, Side, glob, listing};
 
 use crate::badge::Badge;
 use crate::cli::Options;
@@ -495,6 +495,18 @@ impl Session {
         self.settings.set_custom_color(color);
     }
 
+    /// What to call each attached screen, aligned with `screens()`.
+    ///
+    /// The name the monitor reports, made unique: two of the same model
+    /// report the same one, and a list offering "DELL U2415" twice is one
+    /// nobody can choose from. Here rather than in the window because the
+    /// Identify badge has to agree with the list -- the whole point of it
+    /// is mapping the screen in front of you onto the row in the window,
+    /// and two different names for one screen would defeat that.
+    pub fn screen_labels(&self) -> Vec<String> {
+        listing::unique(self.screens.iter().map(|m| m.label().to_string()))
+    }
+
     /// Every attached screen, as last read.
     pub fn screens(&self) -> &[Monitor] {
         &self.screens
@@ -621,6 +633,17 @@ impl Session {
     fn rebuild(&mut self) -> windows::core::Result<()> {
         let (chosen, _) = self.chosen();
         let wanted: Vec<String> = chosen.iter().map(|m| m.key.clone()).collect();
+        // Once, not once per badge: making the names unique reads every
+        // screen, so n badges would be the same answer computed n times.
+        let labels = self.screen_labels();
+        let label_of = |key: &str| {
+            self.screens
+                .iter()
+                .position(|m| m.key == key)
+                .and_then(|at| labels.get(at))
+                .cloned()
+                .unwrap_or_else(|| key.to_string())
+        };
 
         // A screen that has gone takes its windows with it.
         self.overlays.retain(|(key, _)| wanted.contains(key));
@@ -635,16 +658,21 @@ impl Session {
                 self.overlays.push((screen.key.clone(), overlay));
             }
             if self.identify && !self.badges.iter().any(|(key, _)| *key == screen.key) {
-                let badge = Badge::new(screen)?;
-                badge.show(screen)?;
+                // The label the window's own row shows, not the screen's
+                // own idea of its name: they have to be the same words or
+                // the badge cannot be matched to the list.
+                let label = label_of(&screen.key);
+                let badge = Badge::new(screen, &label)?;
+                badge.show(screen, &label)?;
                 self.badges.push((screen.key.clone(), badge));
             }
         }
         // The badges are created after the overlays and shown last, so they
         // sit above the colour rather than under it.
+        //
         for (key, badge) in &self.badges {
             if let Some(screen) = chosen.iter().find(|m| m.key == *key) {
-                badge.show(screen)?;
+                badge.show(screen, &label_of(key))?;
             }
         }
         Ok(())
