@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
-    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, NMCUSTOMDRAW, ODS_COMBOBOXEDIT, ODS_FOCUS, ODS_SELECTED,
-    ODT_COMBOBOX, TBCD_CHANNEL, TBCD_THUMB, TBCD_TICS, TBM_GETTHUMBRECT,
+    CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, NMCUSTOMDRAW, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_FOCUS,
+    ODS_SELECTED, ODT_COMBOBOX, TBCD_CHANNEL, TBCD_THUMB, TBCD_TICS, TBM_GETTHUMBRECT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_GETLBTEXT, CB_GETLBTEXTLEN, GetClientRect, SendMessageW,
@@ -127,6 +127,9 @@ struct Face {
     hot: bool,
     pressed: bool,
     focused: bool,
+    /// Whether the control can be used at all. A disabled face is drawn in
+    /// the secondary ink and takes no hover, because it does nothing.
+    disabled: bool,
 }
 
 /// Paint one owner-drawn control.
@@ -146,9 +149,10 @@ pub(super) fn draw_item(state: &RefCell<State>, item: &DRAWITEMSTRUCT) {
         // never erased for us, and none of these faces cover their whole
         // rectangle, so without this the ring from the last hover stays put.
         surface: if control.on_card { s.palette.card } else { s.palette.base },
-        hot: control.hot,
+        hot: control.hot && !has(item.itemState, ODS_DISABLED),
         pressed: has(item.itemState, ODS_SELECTED),
         focused: has(item.itemState, ODS_FOCUS),
+        disabled: has(item.itemState, ODS_DISABLED),
     };
     unsafe {
         let brush = CreateSolidBrush(colorref(face.surface));
@@ -287,13 +291,14 @@ fn draw_check(s: &State, face: &Face, control: &Control, checked: bool, swatch: 
         }
         label_rect.right = chip_rect.left - s.px(8.0);
     }
+    let ink = if face.disabled { s.palette.text_secondary } else { s.palette.text };
     if control.detail.is_empty() {
         text(
             dc,
             label_rect,
             label,
             s.fonts.body,
-            s.palette.text,
+            ink,
             DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
         );
     } else {

@@ -24,6 +24,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::System::Threading::{
     GET_GUI_RESOURCES_FLAGS, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
@@ -351,6 +352,57 @@ fn rebuilding_the_monitor_list_leaks_no_windows() {
     }
     let grown = handles(GR_USEROBJECTS).saturating_sub(before);
     assert!(grown < 32, "rebuilding the list leaked {grown} window handles");
+}
+
+/// Cycle cannot be armed on a queue too short to be one, and says so.
+///
+/// The GTK build greys its switch out on the same test. A control that
+/// silently did nothing when clicked would be worse than either.
+#[test]
+fn cycle_is_unavailable_until_the_queue_is_a_sequence() {
+    let Some(window) = open() else { return };
+    settle(&window);
+
+    let cycle = {
+        let state = unsafe { &*window.state }.borrow();
+        state.control(ID_CYCLE).map(|c| c.hwnd).expect("the Cycle box exists")
+    };
+    assert!(
+        unsafe { IsWindowEnabled(cycle) }.as_bool(),
+        "the default queue is playable, so Cycle is available",
+    );
+
+    // Down to the floor, which is the shortest a queue goes.
+    for _ in 0..(whitescreen_core::queue::MAX_LEN + 4) {
+        let step = {
+            let state = unsafe { &*window.state }.borrow();
+            state.controls.iter().find(|c| matches!(c.kind, Kind::QueueStep(_))).map(|c| c.hwnd)
+        };
+        let Some(step) = step else { break };
+        unsafe {
+            SendMessageW(step, WM_RBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        settle(&window);
+    }
+    // The floor is itself playable, so it stays available -- that is the
+    // point of where the floor is.
+    assert!(unsafe { IsWindowEnabled(cycle) }.as_bool());
+
+    // A queue forced below the floor from outside, which a hand-edited
+    // settings file can do.
+    {
+        let mut state = unsafe { &*window.state }.borrow_mut();
+        state.session.set_queue_colors(&[Rgba::new(255, 255, 255)]);
+        assert!(!state.session.cycle_playable(), "one colour is not a sequence");
+        state.session.set_cycle_armed(true);
+        assert!(!state.session.cycle_armed(), "and cannot be armed");
+    }
+    rebuild_queue_strip(window.hwnd, unsafe { &*window.state });
+    settle(&window);
+    assert!(
+        !unsafe { IsWindowEnabled(cycle) }.as_bool(),
+        "and the window greys the box out rather than refusing in silence",
+    );
 }
 
 /// The queue strip: a step per colour, one added, one taken away.

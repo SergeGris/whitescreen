@@ -256,10 +256,30 @@ And the parts that are not about looks:
   custom colour. The same keys the GTK build writes, so the promise that
   either build reads the other's profile covers all of them.
 
-None of the drawing above has been seen on a real screen: CI type-checks and
-lints it for `x86_64-pc-windows-msvc`, links the release executable and runs
-`--version`, `--help` and `--list-monitors`, but a GitHub runner cannot open a
-window and judge it. Corrections from anyone who can are welcome.
+Nobody has *looked* at the drawing above — judging a window is a job for
+eyes, and corrections from anyone who has a pair and a Windows machine are
+welcome. What CI does do is run it. A GitHub runner has a desktop session, so
+the Windows job creates the window for real and then:
+
+- clicks every control in it, twice over, so a toggle that cannot be
+  untoggled fails there rather than in front of someone;
+- drags every slider end to end and checks the value comes back;
+- resizes it from 2000×1400 down to 1×1, where a card's width goes negative
+  if the layout has a mistake in it;
+- switches the theme, the accent colour, the scale factor and the monitor
+  list under it, several times over;
+- shows the overlays and takes them down;
+- hands it a forwarded command line, and one from a pretend other
+  application that it must ignore;
+- and counts the process's GDI and USER handles across two hundred repaints
+  and fifty list rebuilds, because every face in this window is drawn with
+  brushes it creates and frees, and one that forgets a brush runs a machine
+  out of GDI objects in an afternoon.
+
+That is the class of fault this front end has actually shipped — a `RefCell`
+borrowed twice in one message, a control id reaching the wrong arm — and
+none of it is visible to a type-checker. A machine with no desktop to draw
+on says so and stops, rather than passing quietly.
 
 Everything the GTK window does, this one now does, with one exception:
 **its strings are English only.** The GTK build is translated through

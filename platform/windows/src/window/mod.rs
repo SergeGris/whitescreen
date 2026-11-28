@@ -41,7 +41,9 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
@@ -810,6 +812,8 @@ fn rebuild_queue_strip(hwnd: HWND, cell: &RefCell<State>) {
         let _ = unsafe { DestroyWindow(step) };
     }
     let _ = fill_queue_strip(hwnd, cell);
+    // `reload` ends in `sync_enabled`, which is what greys the Cycle box
+    // when the queue has just become too short to play.
     reload(hwnd, cell, None);
 }
 
@@ -983,8 +987,28 @@ fn reload(hwnd: HWND, state: &RefCell<State>, dpi: Option<u32>) {
     }
 
     layout::place(hwnd, state);
+    sync_enabled(state);
     unsafe {
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
+}
+
+/// Grey out the controls that cannot do anything just now.
+///
+/// `EnableWindow` rather than a flag of our own: a disabled control stops
+/// taking clicks and stops taking the focus on tab, and says so to a screen
+/// reader. The GTK build makes the same switch insensitive on the same
+/// test, and a control that silently did nothing when clicked would be
+/// worse than either.
+fn sync_enabled(state: &RefCell<State>) {
+    let Ok(s) = state.try_borrow() else { return };
+    // Arming a queue of one colour would leave a timer running that changed
+    // nothing, so the session refuses; this is the window saying so.
+    let playable = s.session.cycle_playable();
+    if let Some(control) = s.control(ID_CYCLE) {
+        unsafe {
+            let _ = EnableWindow(control.hwnd, playable);
+        }
     }
 }
 
