@@ -24,6 +24,13 @@ pub const DEFAULT: &[Rgba] = &[
     Rgba::new(255, 255, 0),
 ];
 
+/// Fewest steps that are a cycle at all.
+///
+/// One colour repeated is not a sequence, and arming the cycle on it would
+/// leave a timer running that changed nothing -- so the control that arms it
+/// stays off until there are two. Both front ends draw the line here.
+pub const MIN_LEN: usize = 2;
+
 /// Upper bound on the queue. The strip that edits it is one row and the
 /// window has a width; past this it would either wrap or push the card out
 /// of shape.

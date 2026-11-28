@@ -21,15 +21,16 @@
 //! creation fails and the test says so and stops rather than failing. A
 //! machine that cannot show a window has not told us anything about one.
 
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::{
     GET_GUI_RESOURCES_FLAGS, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_COMMAND, WM_COPYDATA,
-    WM_DISPLAYCHANGE, WM_HSCROLL, WM_SETTINGCHANGE, WM_THEMECHANGED,
+    BN_CLICKED, GetClientRect, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_COMMAND,
+    WM_COPYDATA, WM_DISPLAYCHANGE, WM_HSCROLL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_THEMECHANGED,
 };
 
 use whitescreen_core::Rgba;
@@ -350,6 +351,137 @@ fn rebuilding_the_monitor_list_leaks_no_windows() {
     }
     let grown = handles(GR_USEROBJECTS).saturating_sub(before);
     assert!(grown < 32, "rebuilding the list leaked {grown} window handles");
+}
+
+/// The queue strip: a step per colour, one added, one taken away.
+#[test]
+fn the_queue_can_be_edited_from_the_strip() {
+    let Some(window) = open() else { return };
+    settle(&window);
+
+    let steps = |window: &ControlWindow| -> usize {
+        let state = unsafe { &*window.state }.borrow();
+        state.controls.iter().filter(|c| matches!(c.kind, Kind::QueueStep(_))).count()
+    };
+    let colors = |window: &ControlWindow| unsafe { &*window.state }.borrow().session.queue_colors();
+
+    assert_eq!(steps(&window), colors(&window).len(), "a swatch per step");
+    let was = colors(&window).len();
+    assert!(was >= whitescreen_core::queue::MIN_LEN, "the default queue is playable");
+
+    click(&window, ID_QUEUE_ADD);
+    assert_eq!(colors(&window).len(), was + 1, "Add should append a step");
+    assert_eq!(steps(&window), was + 1, "and the strip should grow with it");
+
+    // Right-clicking a step takes it out again.
+    let first = {
+        let state = unsafe { &*window.state }.borrow();
+        state.controls.iter().find(|c| matches!(c.kind, Kind::QueueStep(_))).map(|c| c.hwnd)
+    };
+    if let Some(step) = first {
+        unsafe {
+            SendMessageW(step, WM_RBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        settle(&window);
+        assert_eq!(colors(&window).len(), was, "a right-click should remove that step");
+        assert_eq!(steps(&window), was, "and the strip should shrink with it");
+    }
+
+    // Never past the ceiling, however many times Add is pressed.
+    for _ in 0..(whitescreen_core::queue::MAX_LEN + 4) {
+        click(&window, ID_QUEUE_ADD);
+    }
+    assert_eq!(
+        colors(&window).len(),
+        whitescreen_core::queue::MAX_LEN,
+        "the queue should stop at its ceiling",
+    );
+
+    // And never below the floor, however many are removed.
+    for _ in 0..(whitescreen_core::queue::MAX_LEN + 4) {
+        let step = {
+            let state = unsafe { &*window.state }.borrow();
+            state.controls.iter().find(|c| matches!(c.kind, Kind::QueueStep(_))).map(|c| c.hwnd)
+        };
+        let Some(step) = step else { break };
+        unsafe {
+            SendMessageW(step, WM_RBUTTONUP, Some(WPARAM(0)), Some(LPARAM(0)));
+        }
+        settle(&window);
+    }
+    assert_eq!(
+        colors(&window).len(),
+        whitescreen_core::queue::MIN_LEN,
+        "and stop at its floor, because one colour is not a cycle",
+    );
+}
+
+/// Clicking a monitor's colour chip aims the card at that screen.
+///
+/// The row has two targets in one control -- the box and the chip -- so
+/// this is the test that they do not do each other's job.
+#[test]
+fn a_monitor_chip_aims_the_card_and_the_box_still_ticks() {
+    let Some(window) = open() else { return };
+    settle(&window);
+
+    let (row, key, covered_before) = {
+        let state = unsafe { &*window.state }.borrow();
+        let Some(control) = state.controls.iter().find(|c| c.kind == Kind::Monitor) else {
+            // A machine with no monitors has no rows, and nothing to say.
+            return;
+        };
+        (control.hwnd, state.monitor_key(control.id), state.checked(control.id))
+    };
+
+    // Inside the chip at the right-hand end.
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(row, &raw mut client);
+    }
+    let chip_x = client.right - 4;
+    let middle = (client.top + client.bottom) / 2;
+    press(row, chip_x, middle);
+    settle(&window);
+
+    assert_eq!(
+        unsafe { &*window.state }.borrow().target,
+        key,
+        "clicking the chip should aim the card at that screen",
+    );
+    assert_eq!(
+        unsafe { &*window.state }.borrow().session.selection().is_empty(),
+        covered_before,
+        "and should not have changed what is covered",
+    );
+
+    // Again, to go back to all of them.
+    press(row, chip_x, middle);
+    settle(&window);
+    assert_eq!(
+        unsafe { &*window.state }.borrow().target,
+        None,
+        "clicking it twice goes back to every screen",
+    );
+
+    // And a press on the label, which is the box's half of the row: it
+    // must reach the button rather than being eaten by the aiming.
+    press(row, client.left + 4, middle);
+    settle(&window);
+    assert_eq!(
+        unsafe { &*window.state }.borrow().target,
+        None,
+        "a press away from the chip does not aim",
+    );
+}
+
+/// Press and release the mouse at a point inside a control.
+fn press(control: HWND, x: i32, y: i32) {
+    let at = LPARAM((y << 16 | (x & 0xFFFF)) as isize);
+    unsafe {
+        SendMessageW(control, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at));
+        SendMessageW(control, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
+    }
 }
 
 /// A forwarded command line reaches the window and does what it says.

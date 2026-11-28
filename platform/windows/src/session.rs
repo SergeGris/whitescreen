@@ -505,6 +505,14 @@ impl Session {
         self.cycle.is_some()
     }
 
+    /// Which step the queue is on, when it is playing.
+    ///
+    /// `None` when it is not: a strip with nothing marked is the honest
+    /// picture of a queue that is not running.
+    pub fn queue_index(&self) -> Option<usize> {
+        self.cycle.as_ref().and_then(|cycle| cycle.steps.index())
+    }
+
     pub fn queue_colors(&self) -> Vec<Rgba> {
         self.cycle.as_ref().map_or_else(|| self.saved_queue.clone(), |c| c.steps.colors().to_vec())
     }
@@ -535,8 +543,21 @@ impl Session {
     /// Arm or disarm the cycle. Arming does not start anything on its own:
     /// the queue plays onto the screens, so it runs while they are covered
     /// and not before -- the same rule as the GTK build.
+    /// Whether there is enough of a queue to be worth playing.
+    ///
+    /// One colour repeated is not a sequence: arming it would leave a timer
+    /// running that changed nothing, and a control that was on while
+    /// nothing happened. The GTK build greys its switch out on the same
+    /// test; this refuses to arm, so the command line and the window agree.
+    pub fn cycle_playable(&self) -> bool {
+        self.saved_queue.len() >= queue::MIN_LEN
+    }
+
     pub fn set_cycle_armed(&mut self, armed: bool) {
         if armed == self.cycle.is_some() {
+            return;
+        }
+        if armed && !self.cycle_playable() {
             return;
         }
         if armed {

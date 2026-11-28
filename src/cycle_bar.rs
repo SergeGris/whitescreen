@@ -28,7 +28,8 @@ use whitescreen_core::queue::{
 };
 
 /// Fewer steps than this is not a cycle, so the switch stays insensitive.
-const MIN_STEPS: usize = 2;
+/// In the core because the Windows window draws the same line.
+use whitescreen_core::queue::MIN_LEN as MIN_STEPS;
 
 mod imp {
     use super::*;

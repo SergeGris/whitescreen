@@ -416,8 +416,9 @@ pub(super) fn place(hwnd: HWND, state: &RefCell<State>) {
             }
         }
 
-        // Session: the two switches, then the cycle's two meters.
-        let session_card = page.row(card_pad * 2 + heading + row * 3 + row_gap, gap);
+        // Session: the switches, the queue strip, then the two meters.
+        let session_card =
+            page.row(card_pad * 2 + heading + row * 3 + px(metric::CHIP_H) + row_gap * 2, gap);
         chrome.cards.push(session_card);
         let mut column = Stack {
             x: session_card.left + card_pad,
@@ -439,6 +440,25 @@ pub(super) fn place(hwnd: HWND, state: &RefCell<State>) {
             moves.push((control.hwnd, RECT { left, right: left + width, ..switches }));
             left += width + gap * 2;
         }
+        // The queue: one swatch per step, then the button that adds one.
+        let strip = column.row(px(metric::CHIP_H), row_gap);
+        let step = px(metric::CHIP_W);
+        let mut left = strip.left;
+        for control in s.controls.iter().filter(|c| matches!(c.kind, Kind::QueueStep(_))) {
+            moves.push((control.hwnd, RECT { left, right: left + step, ..strip }));
+            left += step + px(metric::CHIP_GAP);
+        }
+        if let Some(control) = s.control(ID_QUEUE_ADD) {
+            // Hidden once the queue is as long as it may be, rather than
+            // offered and then refused.
+            let full = s.session.queue_colors().len() >= queue::MAX_LEN;
+            let width = measure(&control.label, s.fonts.body) + px(28.0);
+            moves.push((control.hwnd, RECT { left, right: left + width, ..strip }));
+            unsafe {
+                let _ = ShowWindow(control.hwnd, if full { SW_HIDE } else { SW_SHOW });
+            }
+        }
+
         // How long each step lasts, and when to give up and take the
         // overlays down. Both were command-line-only until now.
         meter_row(&s, &mut column, &mut chrome, &mut moves, Meter::Interval, label_w, row);

@@ -47,14 +47,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_OWNERDRAW, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
     CB_SETITEMHEIGHT, CBN_SELCHANGE, CBS_DROPDOWNLIST, CBS_HASSTRINGS, CBS_OWNERDRAWFIXED,
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDCANCEL, IDOK, LoadCursorW, MINMAXINFO,
-    PostQuitMessage, RegisterClassW, SPI_SETHIGHCONTRAST, SPI_SETNONCLIENTMETRICS, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_HSCROLL, WM_MEASUREITEM, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT,
-    WM_PRINTCLIENT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetParent, GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDCANCEL, IDOK, LoadCursorW,
+    MINMAXINFO, PostQuitMessage, RegisterClassW, SPI_SETHIGHCONTRAST, SPI_SETNONCLIENTMETRICS,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_COPYDATA, WM_CREATE,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HSCROLL, WM_LBUTTONDOWN, WM_MEASUREITEM,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONUP, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -101,7 +102,10 @@ const ID_SIDE_LAST: usize = 254;
 const ID_SECOND: usize = 255;
 const ID_SECOND_COLOR: usize = 256;
 const ID_METER_FIRST: usize = 260;
+const ID_QUEUE_ADD: usize = 270;
 const ID_MONITOR_FIRST: usize = 300;
+/// One per step, so the block is as long as the queue may be.
+const ID_QUEUE_FIRST: usize = 400;
 
 /// Which halves a region can cover, in the order the GTK build offers them.
 const SIDES: &[(&str, Side)] = &[
@@ -258,6 +262,8 @@ enum Kind {
     Radio,
     /// A monitor row: a checkbox carrying that screen's colour.
     Monitor,
+    /// One step of the cycle queue, by its place in it.
+    QueueStep(usize),
     /// The one drop-down.
     Combo,
     /// A trackbar, and the quantity it edits.
@@ -278,6 +284,8 @@ struct Control {
     /// The second line, where there is one: a monitor row's connector and
     /// mode under its name.
     detail: String,
+    /// The colour a queue step shows, which changes under it.
+    swatch: Option<Rgba>,
     /// Whether the pointer is over it. Maintained by `hover_proc`.
     hot: bool,
 }
@@ -368,6 +376,11 @@ impl State {
         }
     }
 
+    /// Whether the chips are aimed at the screen one monitor row stands for.
+    fn aimed_at(&self, id: usize) -> bool {
+        self.target.is_some() && self.monitor_key(id) == self.target
+    }
+
     /// What the second-colour swatch shows: the colour in force if there is
     /// one, and otherwise the last one chosen.
     fn saved_second(&self) -> Rgba {
@@ -401,6 +414,22 @@ impl State {
             Some(key) => self.session.monitor_color(key).unwrap_or(self.session.shared_color()),
             None => self.session.shared_color(),
         }
+    }
+}
+
+/// Where a monitor row's colour chip sits inside the row.
+///
+/// One definition, because the painter draws it and the click has to know
+/// whether it landed on it -- and a click that disagreed with the paint by
+/// two pixels would be a control that sometimes did the other thing.
+fn monitor_chip(s: &State, row: RECT) -> RECT {
+    let chip = s.px(18.0);
+    let middle = (row.top + row.bottom) / 2;
+    RECT {
+        left: row.right - chip,
+        top: middle - chip / 2,
+        right: row.right,
+        bottom: middle + chip / 2,
     }
 }
 
@@ -588,6 +617,7 @@ impl ControlWindow {
         controls.push(self.spawn("", ID_SECOND_COLOR, Kind::Swatch(DEFAULT_SECOND))?);
 
         controls.push(self.spawn("Cycle while an overlay is up", ID_CYCLE, Kind::Check)?);
+        controls.push(self.spawn("Add step", ID_QUEUE_ADD, Kind::Push { accent: false })?);
         controls.push(self.spawn("Per-monitor colors", ID_PER_MONITOR, Kind::Check)?);
         controls.push(self.spawn("", ID_APPLIES_TO, Kind::Combo)?);
         for meter in Meter::ALL {
@@ -596,6 +626,7 @@ impl ControlWindow {
 
         cell.borrow_mut().controls = controls;
         fill_monitor_list(self.hwnd, cell)?;
+        fill_queue_strip(self.hwnd, cell)?;
         self.sync_controls();
         Ok(())
     }
@@ -700,6 +731,7 @@ fn spawn(
         on_card,
         label: label.to_string(),
         detail: String::new(),
+        swatch: None,
         hot: false,
     })
 }
@@ -731,6 +763,52 @@ fn fill_monitor_list(hwnd: HWND, cell: &RefCell<State>) -> windows::core::Result
     cell.borrow_mut().controls.extend(created);
     sync_applies_to(cell);
     Ok(())
+}
+
+/// One swatch per step of the queue.
+///
+/// Rebuilt rather than updated: a step is a window, and the queue can grow
+/// and shrink. The same shape as `fill_monitor_list`, for the same reason.
+fn fill_queue_strip(hwnd: HWND, cell: &RefCell<State>) -> windows::core::Result<()> {
+    let colors = cell.borrow().session.queue_colors();
+
+    let mut created = Vec::new();
+    for (at, color) in colors.iter().enumerate().take(queue::MAX_LEN) {
+        let mut control = spawn(
+            hwnd,
+            cell as *const _ as usize,
+            // What a screen reader says, since the swatch has no text of
+            // its own. One-based, as a person counts steps.
+            &format!("Step {} of {}", at + 1, colors.len()),
+            ID_QUEUE_FIRST + at,
+            Kind::QueueStep(at),
+        )?;
+        control.swatch = Some(*color);
+        created.push(control);
+    }
+    cell.borrow_mut().controls.extend(created);
+    Ok(())
+}
+
+/// Put the strip back in step with the queue behind it.
+fn rebuild_queue_strip(hwnd: HWND, cell: &RefCell<State>) {
+    let stale: Vec<HWND> = {
+        let Ok(mut s) = cell.try_borrow_mut() else { return };
+        let stale = s
+            .controls
+            .iter()
+            .filter(|c| matches!(c.kind, Kind::QueueStep(_)))
+            .map(|c| c.hwnd)
+            .collect();
+        s.controls.retain(|c| !matches!(c.kind, Kind::QueueStep(_)));
+        stale
+    };
+    // Outside the borrow: tearing down a window runs its handlers.
+    for step in stale {
+        let _ = unsafe { DestroyWindow(step) };
+    }
+    let _ = fill_queue_strip(hwnd, cell);
+    reload(hwnd, cell, None);
 }
 
 /// What to call each screen in the window.
@@ -1280,12 +1358,95 @@ unsafe extern "system" fn hover_proc(
         WM_MOUSELEAVE => {
             set_hot(data, hwnd, false);
         }
+        // A monitor row has two targets in it: the box, which chooses
+        // whether that screen is covered, and the colour chip at the far
+        // end, which aims the chips at it. Win32 has no notion of a button
+        // with two halves, so the press is read here and taken before the
+        // button itself ever sees it.
+        // Right-clicking a step takes it out. There is no room on a swatch
+        // for a close button at any sane size, and a queue you can only add
+        // to is not an editable queue.
+        WM_RBUTTONUP if id >= ID_QUEUE_FIRST => {
+            remove_step(data, id);
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN if (ID_MONITOR_FIRST..ID_QUEUE_FIRST).contains(&id) => {
+            if aim_from_row(data, hwnd, id, lparam) {
+                return LRESULT(0);
+            }
+        }
         WM_NCDESTROY => {
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(hover_proc), id) };
         }
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Take one step out of the queue.
+///
+/// Refused at the floor rather than allowed down to nothing: one colour
+/// repeated is not a cycle, and a queue of none would arm a timer that
+/// changed nothing.
+fn remove_step(data: usize, id: usize) {
+    if data == 0 {
+        return;
+    }
+    let state = unsafe { &*(data as *const RefCell<State>) };
+    let Some(at) = id.checked_sub(ID_QUEUE_FIRST) else { return };
+
+    let parent = {
+        let Ok(mut s) = state.try_borrow_mut() else { return };
+        let mut colors = s.session.queue_colors();
+        if at >= colors.len() || colors.len() <= queue::MIN_LEN {
+            return;
+        }
+        colors.remove(at);
+        s.session.set_queue_colors(&colors);
+        let Some(first) = s.controls.first().map(|c| c.hwnd) else { return };
+        unsafe { GetParent(first).unwrap_or_default() }
+    };
+    if !parent.is_invalid() {
+        rebuild_queue_strip(parent, state);
+    }
+}
+
+/// Aim the chips at a monitor, if the press landed on its colour chip.
+///
+/// True when it did, which means the row must not also treat it as a tick:
+/// one press does one thing.
+fn aim_from_row(data: usize, hwnd: HWND, id: usize, lparam: LPARAM) -> bool {
+    if data == 0 {
+        return false;
+    }
+    // The low and high halves are x and y in the control's own
+    // coordinates, and both are signed: a drag can leave the window.
+    let x = i32::from((lparam.0 & 0xFFFF) as u16 as i16);
+    let y = i32::from(((lparam.0 >> 16) & 0xFFFF) as u16 as i16);
+
+    let state = unsafe { &*(data as *const RefCell<State>) };
+    let parent = {
+        let Ok(mut s) = state.try_borrow_mut() else { return false };
+        let mut row = RECT::default();
+        let _ = unsafe { GetClientRect(hwnd, &raw mut row) };
+        let chip = monitor_chip(&s, row);
+        if x < chip.left || x >= chip.right || y < chip.top || y >= chip.bottom {
+            return false;
+        }
+        // Clicking the chip of the screen already aimed at goes back to all
+        // of them, which is the only way back without the drop-down.
+        let key = s.monitor_key(id);
+        s.target = if s.target == key { None } else { key };
+        unsafe { GetParent(hwnd).unwrap_or_default() }
+    };
+
+    if !parent.is_invalid() {
+        sync_applies_to(state);
+        // The preview takes the shape of whichever screen is aimed at now.
+        layout::place(parent, state);
+        refresh(parent);
+    }
+    true
 }
 
 /// Record that the pointer has arrived at or left a control.
@@ -1315,6 +1476,33 @@ fn set_hot(data: usize, hwnd: HWND, hot: bool) -> bool {
 
 /// A control was clicked.
 fn command(hwnd: HWND, state: &RefCell<State>, id: usize) {
+    // Set by the arms that change how many windows the strip needs.
+    let mut rebuild_strip = false;
+
+    // A queue step opens the picker for itself, so it goes before the
+    // aimed-colour path below.
+    if let Some(at) = id.checked_sub(ID_QUEUE_FIRST).filter(|at| *at < queue::MAX_LEN) {
+        let (current, custom) = {
+            let Ok(s) = state.try_borrow() else { return };
+            let colors = s.session.queue_colors();
+            match colors.get(at) {
+                Some(color) => (*color, s.session.custom_color()),
+                None => return,
+            }
+        };
+        if let Some(picked) = choose_color(hwnd, current, custom)
+            && let Ok(mut s) = state.try_borrow_mut()
+        {
+            let mut colors = s.session.queue_colors();
+            if at < colors.len() {
+                colors[at] = picked;
+                s.session.set_queue_colors(&colors);
+            }
+        }
+        rebuild_queue_strip(hwnd, state);
+        return;
+    }
+
     // The colour dialog is modal and pumps messages of its own, so no
     // borrow of the state may be held while it is up: a repaint arriving
     // mid-dialog would be the second borrow.
@@ -1382,6 +1570,8 @@ fn command(hwnd: HWND, state: &RefCell<State>, id: usize) {
             }
             ID_CYCLE => {
                 let armed = !s.session.cycle_armed();
+                // Refused on a queue too short to be a sequence, which the
+                // session decides so that the command line agrees.
                 s.session.set_cycle_armed(armed);
             }
             ID_PER_MONITOR => {
@@ -1429,9 +1619,24 @@ fn command(hwnd: HWND, state: &RefCell<State>, id: usize) {
                     s.session.set_fill(next);
                 }
             }
-            id if id >= ID_MONITOR_FIRST => toggle_monitor(s, id),
+            ID_QUEUE_ADD => {
+                // Appends whatever the chips are set to, which is the
+                // colour the person is looking at.
+                let mut colors = s.session.queue_colors();
+                if colors.len() < queue::MAX_LEN {
+                    colors.push(s.aimed_color());
+                    s.session.set_queue_colors(&colors);
+                    rebuild_strip = true;
+                }
+            }
+            id if (ID_MONITOR_FIRST..ID_QUEUE_FIRST).contains(&id) => toggle_monitor(s, id),
             _ => {}
         }
+    }
+    // A queue that grew or shrank has a different number of windows in it.
+    if rebuild_strip {
+        rebuild_queue_strip(hwnd, state);
+        return;
     }
     // Switching the region mode on or off adds or removes a row, so the
     // cards change height: laid out again rather than merely repainted.

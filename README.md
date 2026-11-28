@@ -182,7 +182,7 @@ cargo test -p whitescreen-core             # anywhere
 | System accent color | — | ✓ |
 | Translations | ✓ | — |
 | One instance, `--hide` from a keybind | ✓ | ✓ |
-| Control window | ✓ | partial — see below |
+| Control window | ✓ | ✓ — English only, see below |
 
 The settings *format* is one implementation in `whitescreen-core`, right down
 to how a backslash is escaped, so a profile written by one build is read by
@@ -261,13 +261,22 @@ lints it for `x86_64-pc-windows-msvc`, links the release executable and runs
 `--version`, `--help` and `--list-monitors`, but a GitHub runner cannot open a
 window and judge it. Corrections from anyone who can are welcome.
 
-These parts are still missing against the GTK window:
+Everything the GTK window does, this one now does, with one exception:
+**its strings are English only.** The GTK build is translated through
+gettext; nothing here is, and wiring a catalogue into a portable single
+executable is its own job.
 
-- the cycle queue strip — the queue plays, and `--queue` sets it, but there
-  is no UI to edit the steps
-- clicking a monitor row aims the chips at it — the row shows that screen's
-  colour, but the card is still aimed from **Applies to**
-- translations: the window's own strings are English only
+Two controls work differently because Win32 has no equivalent of the
+widgets the GTK build uses:
+
+- a **monitor row** has two targets in it — the box chooses whether that
+  screen is covered, the colour chip at the far end aims the chips at it
+  (and clicking that chip again goes back to all of them);
+- a **queue step** is re-coloured by clicking it and removed by
+  right-clicking it, there being no room on a swatch for a close button at
+  any sane size. **Add step** appends whatever the chips are set to. The
+  queue stops at 16 steps and will not go below 2, because one colour
+  repeated is not a cycle.
 
 #### One instance
 

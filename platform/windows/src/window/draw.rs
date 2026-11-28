@@ -165,6 +165,12 @@ pub(super) fn draw_item(state: &RefCell<State>, item: &DRAWITEMSTRUCT) {
         }
         Kind::Swatch(color) => draw_swatch(&s, &face, color, s.aimed_color() == color),
         Kind::Push { accent } => draw_push(&s, &face, &control.label, accent),
+        // A step of the queue: the colour it will show, with the step the
+        // ring is on marked, as the GTK strip marks it.
+        Kind::QueueStep(at) => {
+            let color = control.swatch.unwrap_or_default();
+            draw_swatch(&s, &face, color, s.session.queue_index() == Some(at))
+        }
         Kind::Check => draw_check(&s, &face, control, s.checked(control.id), None),
         Kind::Radio => draw_radio(&s, &face, &control.label, s.checked(control.id)),
         Kind::Monitor => draw_check(
@@ -263,20 +269,22 @@ fn draw_check(s: &State, face: &Face, control: &Control, checked: bool, swatch: 
 
     let mut label_rect = RECT { left: box_rect.right + s.px(10.0), ..rect };
     if let Some(color) = swatch {
-        // The screen's colour at the right-hand end of the row.
-        let chip = s.px(18.0);
-        let chip_rect = RECT {
-            left: rect.right - chip,
-            top: middle - chip / 2,
-            right: rect.right,
-            bottom: middle + chip / 2,
-        };
+        // The screen's colour at the right-hand end of the row, and a
+        // target of its own: clicking it aims the chips at that screen
+        // rather than ticking the box.
+        let chip_rect = super::monitor_chip(s, rect);
         let edge = crate::theme::blend(
             color,
             if color.luma() > 0.5 { Rgba::new(0, 0, 0) } else { Rgba::new(255, 255, 255) },
             0.35,
         );
         round_rect(dc, chip_rect, s.px(RADIUS_CONTROL), Some(color), Some(edge));
+        // A ring while the chips are aimed here, which is the same way a
+        // colour chip shows that it is the one in force.
+        if s.aimed_at(control.id) {
+            let ring = inset(chip_rect, -s.px(2.0));
+            round_rect(dc, ring, s.px(RADIUS_CONTROL) + s.px(2.0), None, Some(s.palette.accent));
+        }
         label_rect.right = chip_rect.left - s.px(8.0);
     }
     if control.detail.is_empty() {
