@@ -181,7 +181,7 @@ cargo test -p whitescreen-core             # anywhere
 | Follows the system light/dark theme | ✓ (libadwaita) | ✓ (Fluent, high contrast too) |
 | System accent color | — | ✓ |
 | Translations | ✓ | — |
-| One instance, `--hide` from a keybind | ✓ | — |
+| One instance, `--hide` from a keybind | ✓ | ✓ |
 | Control window | ✓ | partial — see below |
 
 The settings *format* is one implementation in `whitescreen-core`, right down
@@ -265,15 +265,32 @@ These parts are still missing against the GTK window:
 
 - the cycle queue strip — the queue plays, and `--queue` sets it, but there
   is no UI to edit the steps
-- the interval and auto-hide controls (`--interval` and `--auto-hide` work)
-- the region side buttons and the second-color picker (`--region` and
-  `--second-color` work)
 - clicking a monitor row aims the chips at it — the row shows that screen's
   colour, but the card is still aimed from **Applies to**
 - translations: the window's own strings are English only
 
-> **Also still Linux-only:** one running instance, which is what `--hide`
-> from a keybind talks to.
+#### One instance
+
+`whitescreen.exe` behaves like the GTK build when one is already running: a
+second invocation hands its command line to the first and exits, rather than
+opening a rival window. That is what makes two keybinds work — one to put a
+colour up, one to take it down:
+
+```
+whitescreen.exe --color red --show
+whitescreen.exe --hide
+```
+
+A named mutex answers "is anybody there", the control window's class name
+finds them, and `WM_COPYDATA` carries the arguments — as arguments, so both
+instances parse them with the same code and cannot disagree about what was
+asked for. A forwarded line applies only what it actually named, so a
+keybind that sets a colour does not quietly reset the brightness.
+
+What is deliberately *not* done is exclusion. An instance that cannot find a
+window — one started while the first is still coming up — does the work
+itself instead of refusing, because a colour that appears twice is better
+than a keybind that silently does nothing.
 
 ## Building
 

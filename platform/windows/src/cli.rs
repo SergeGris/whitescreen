@@ -45,7 +45,11 @@ pub use whitescreen_core::queue::{INTERVAL_DEFAULT, INTERVAL_MAX, INTERVAL_MIN};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Show,
-    ListMonitors { json: bool },
+    /// Take down whatever the instance already running has up.
+    Hide,
+    ListMonitors {
+        json: bool,
+    },
     Help,
     Version,
 }
@@ -84,6 +88,7 @@ Options:
                            (\\\\.\\DISPLAY1) and the model. Repeat for several.
   -a, --all                Every attached monitor. The default.
   -p, --pattern NAME       flat, region, exerciser, wedge or grid.
+  -x, --exerciser          Shorthand for --pattern exerciser.
   -r, --region SIDE        full, left, right, top or bottom; implies
                            --pattern region.
   -S, --second-color COLOR Fill the other half of a region instead of
@@ -100,6 +105,11 @@ Options:
   -q, --queue COLORS       Play this comma-separated list instead of the
                            default dead-pixel sequence.
   -I, --identify           Show each monitor's name on the screen itself.
+  -s, --show               Put the overlays up straight away. Every flag but
+                           --hide already does; this is for a script that
+                           would rather say so.
+  -H, --hide               Take the overlays down in the instance already
+                           running, and leave its window where it is.
   -l, --list-monitors      Print the monitor names and sizes, then exit.
   -j, --json               With --list-monitors, print JSON.
   -V, --version            Print the version and exit.
@@ -153,10 +163,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
             }
             "-r" | "--region" => {
                 let v = value("--region")?;
-                side = Some(
-                    Side::from_key(&v)
-                        .ok_or_else(|| format!("not a side: {v} (full, left, right, top, bottom)"))?,
-                );
+                side =
+                    Some(Side::from_key(&v).ok_or_else(|| {
+                        format!("not a side: {v} (full, left, right, top, bottom)")
+                    })?);
                 region_asked = true;
             }
             "-S" | "--second-color" => {
@@ -170,14 +180,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 if !options::brightness_in_range(percent) {
                     return Err(format!(
                         "--brightness is {} to {}, not {v}",
-                        options::BRIGHTNESS_MIN_PERCENT, options::BRIGHTNESS_MAX_PERCENT
+                        options::BRIGHTNESS_MIN_PERCENT,
+                        options::BRIGHTNESS_MAX_PERCENT
                     ));
                 }
                 opts.brightness = (percent / 100.0) as f32;
             }
             "-A" | "--auto-hide" => {
                 let v = value("--auto-hide")?;
-                let minutes: u32 = v.parse().map_err(|_| format!("not a number of minutes: {v}"))?;
+                let minutes: u32 =
+                    v.parse().map_err(|_| format!("not a number of minutes: {v}"))?;
                 opts.auto_hide = (minutes > 0).then_some(minutes);
             }
             "-M" | "--monitor-color" => {
@@ -185,6 +197,12 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Options, String>
                 opts.monitor_colors.push(parse_monitor_color(&v)?);
             }
             "--no-monitor-colors" => opts.no_monitor_colors = true,
+            "-x" | "--exerciser" => opts.fill = Pattern::Exerciser.fill(Side::Full, None),
+            // Showing is what every invocation but --hide does anyway. The
+            // flag exists because the GTK build has it, and a script
+            // written against one has to run against the other.
+            "-s" | "--show" => {}
+            "-H" | "--hide" => opts.action = Action::Hide,
             "-y" | "--cycle" => opts.cycle = true,
             "-I" | "--identify" => opts.identify = true,
             "-i" | "--interval" => {
@@ -253,13 +271,25 @@ mod tests {
     }
 
     #[test]
+    fn the_shorthands_the_gtk_build_has_are_accepted_here_too() {
+        // A script written against one build has to run against the other.
+        assert_eq!(parse_args(&["-x"]).unwrap().fill, Fill::Noise);
+        assert_eq!(parse_args(&["--exerciser"]).unwrap().fill, Fill::Noise);
+
+        // --show is what every other invocation does anyway, so it changes
+        // nothing; what matters is that it is not an error.
+        assert_eq!(parse_args(&["--show"]).unwrap().action, Action::Show);
+        assert_eq!(parse_args(&["-s"]).unwrap(), parse_args(&[]).unwrap());
+
+        assert_eq!(parse_args(&["--hide"]).unwrap().action, Action::Hide);
+        assert_eq!(parse_args(&["-H"]).unwrap().action, Action::Hide);
+    }
+
+    #[test]
     fn colors_come_in_by_name_or_hex() {
         assert_eq!(parse_args(&["--color", "red"]).unwrap().color, Rgba::new(255, 0, 0));
         assert_eq!(parse_args(&["-c", "#123456"]).unwrap().color, Rgba::new(0x12, 0x34, 0x56));
-        assert_eq!(
-            parse_args(&["--color", "octarine"]).unwrap_err(),
-            "not a color: octarine"
-        );
+        assert_eq!(parse_args(&["--color", "octarine"]).unwrap_err(), "not a color: octarine");
     }
 
     #[test]
@@ -277,10 +307,7 @@ mod tests {
         assert_eq!(o.fill, Fill::Region { side: Side::Left, rest: None });
 
         let o = parse_args(&["--second-color", "grey"]).unwrap();
-        assert_eq!(
-            o.fill,
-            Fill::Region { side: Side::Full, rest: Some(Rgba::new(128, 128, 128)) }
-        );
+        assert_eq!(o.fill, Fill::Region { side: Side::Full, rest: Some(Rgba::new(128, 128, 128)) });
 
         // Together, and in either order.
         let o = parse_args(&["-S", "black", "-r", "top"]).unwrap();
@@ -316,10 +343,7 @@ mod tests {
             parse_args(&["--list-monitors"]).unwrap().action,
             Action::ListMonitors { json: false }
         );
-        assert_eq!(
-            parse_args(&["-l", "-j"]).unwrap().action,
-            Action::ListMonitors { json: true }
-        );
+        assert_eq!(parse_args(&["-l", "-j"]).unwrap().action, Action::ListMonitors { json: true });
         assert_eq!(parse_args(&["--help"]).unwrap().action, Action::Help);
         assert_eq!(parse_args(&["-V"]).unwrap().action, Action::Version);
     }
@@ -367,10 +391,7 @@ mod parity_tests {
 
     #[test]
     fn a_malformed_pair_says_so() {
-        assert_eq!(
-            parse_args(&["-M", "DISPLAY1"]).unwrap_err(),
-            "not a NAME=COLOR pair: DISPLAY1"
-        );
+        assert_eq!(parse_args(&["-M", "DISPLAY1"]).unwrap_err(), "not a NAME=COLOR pair: DISPLAY1");
         assert_eq!(parse_args(&["-M", "=red"]).unwrap_err(), "not a NAME=COLOR pair: =red");
         assert_eq!(parse_args(&["-M", "DISPLAY1=octarine"]).unwrap_err(), "not a color: octarine");
     }

@@ -27,7 +27,8 @@ fn main() {
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use whitescreen_win::{
-        ControlWindow, Session, VERSION, alert_on_panic, attach_console, can_print, cli, monitors,
+        ControlWindow, Session, VERSION, alert_on_panic, attach_console, can_print, claim_instance,
+        cli, forward, monitors, raise,
     };
 
     // Printing comes before anything is parsed: a usage error has to reach
@@ -61,7 +62,39 @@ fn main() -> std::process::ExitCode {
             list(&monitors(), json);
             return std::process::ExitCode::SUCCESS;
         }
-        cli::Action::Show => {}
+        cli::Action::Show | cli::Action::Hide => {}
+    }
+
+    // One instance, as the GTK build has one: a second invocation hands its
+    // arguments to the window already running rather than opening a rival.
+    // That is what makes two keybinds -- one to show a colour, one to take
+    // it down -- reach the same window.
+    //
+    // A failure to ask is not a failure to run: an instance that cannot
+    // find the mutex carries on alone, because a tool that refuses to work
+    // because of a mutex is worse than two windows.
+    let instance = claim_instance().unwrap_or(None);
+    if instance.is_none() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if bare {
+            // Nothing was asked for, so the useful thing is to show the
+            // window that is already open.
+            if raise() {
+                return std::process::ExitCode::SUCCESS;
+            }
+        } else if forward(&args) {
+            return std::process::ExitCode::SUCCESS;
+        }
+        // Nobody answered. The mutex holder may be starting up or shutting
+        // down, so this instance does the work itself rather than dropping
+        // it on the floor.
+    }
+
+    // --hide only ever means "the instance already running": there is
+    // nothing of our own to take down. Forwarding above is the whole of it,
+    // so reaching here means there was nobody to tell.
+    if opts.action == cli::Action::Hide {
+        return fail("nothing is running to hide");
     }
 
     let mut session = match Session::new(&opts) {
@@ -73,6 +106,9 @@ fn main() -> std::process::ExitCode {
     // screens does that and nothing else, so a keybind gets the colour and
     // not a control panel. The same rule as the GTK build.
     if bare {
+        // The instance guard lives as long as the window: dropping it is
+        // what lets the next invocation become the one instance.
+        let _instance = instance;
         return match ControlWindow::new(session).and_then(|window| window.run()) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(e) => fail(e),

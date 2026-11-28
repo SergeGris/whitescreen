@@ -50,11 +50,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, HMENU, IDC_ARROW, IDCANCEL, IDOK, LoadCursorW, MINMAXINFO,
     PostQuitMessage, RegisterClassW, SPI_SETHIGHCONTRAST, SPI_SETNONCLIENTMETRICS, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CREATE, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_HSCROLL, WM_MEASUREITEM, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT,
-    WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_COPYDATA, WM_CREATE, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_HSCROLL, WM_MEASUREITEM, WM_MOUSEMOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT,
+    WM_PRINTCLIENT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -135,7 +135,12 @@ const FILLS: &[(&str, Pattern)] = &[
     ("Grid", Pattern::Grid),
 ];
 
-const CLASS_NAME: PCWSTR = w!("WhiteScreenControl");
+/// The class the control window registers.
+///
+/// Public because it is also how a second instance finds the first: see
+/// `single::forward`. A class name is the only handle on a window that
+/// survives not sharing a process.
+pub(crate) const CLASS_NAME: PCWSTR = w!("WhiteScreenControl");
 
 /// A quantity a slider edits.
 ///
@@ -1106,12 +1111,126 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        // A second instance handed us its command line. Answering 1 is how
+        // it learns that somebody took it.
+        WM_COPYDATA => {
+            // Safety: this is the message's own parameter, and `received`
+            // checks the tag before believing any of it.
+            let Some(args) = (unsafe { crate::single::received(lparam) }) else {
+                return LRESULT(0);
+            };
+            apply_forwarded(hwnd, state, &args);
+            LRESULT(1)
+        }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Do what a forwarded command line asked for.
+///
+/// Parsed with the same `cli::parse` the sender used rather than with a
+/// structure passed between them: two parsers would be two command lines,
+/// and the whole point of forwarding is that a keybind means the same thing
+/// whichever instance ends up running it.
+///
+/// A line that will not parse is reported where it was typed, not here: the
+/// sending process has the console, and this one may have no way to say
+/// anything at all. It is dropped rather than guessed at.
+fn apply_forwarded(hwnd: HWND, state: &RefCell<State>, args: &[String]) {
+    let Ok(opts) = crate::cli::parse(args.iter().cloned()) else { return };
+
+    // The queries are answered by the instance that was asked, which has
+    // the console; forwarding one is a caller's mistake, not a thing to act
+    // on here.
+    match opts.action {
+        crate::cli::Action::Help
+        | crate::cli::Action::Version
+        | crate::cli::Action::ListMonitors { .. } => return,
+        crate::cli::Action::Hide | crate::cli::Action::Show => {}
+    }
+
+    // Everything that touches the session happens inside this block and
+    // nothing that paints does: a repaint is synchronous, and a painter
+    // that cannot borrow the state paints nothing at all.
+    {
+        let Ok(mut s) = state.try_borrow_mut() else { return };
+        let s = &mut *s;
+        if opts.action == crate::cli::Action::Hide {
+            // Nothing else in the line matters: --hide is the one flag that
+            // means "stop", and honouring a colour on the way would leave
+            // it set for next time.
+            s.session.hide();
+        } else {
+            // Only what the line actually named. `Options` carries a default
+            // for everything, so applying all of it would quietly undo whatever
+            // the window had been set to.
+            if opts.color != Rgba::WHITE {
+                s.session.set_shared_color(opts.color);
+            }
+            if opts.brightness != 1.0 {
+                s.session.set_brightness(opts.brightness);
+            }
+            if opts.fill != Fill::default() {
+                s.session.set_fill(opts.fill);
+            }
+            if !opts.monitors.is_empty() {
+                let _ = s.session.set_selection(opts.monitors.clone());
+            }
+            for (pattern, color) in &opts.monitor_colors {
+                s.session.set_monitor_color(pattern, *color);
+            }
+            if opts.no_monitor_colors {
+                s.session.set_per_monitor_colors(false);
+            }
+            if let Some(colors) = &opts.queue {
+                s.session.set_queue_colors(colors);
+            }
+            if opts.interval != crate::cli::INTERVAL_DEFAULT {
+                s.session.set_interval(opts.interval);
+            }
+            if opts.auto_hide.is_some() {
+                s.session.set_auto_hide(opts.auto_hide);
+            }
+            if opts.identify {
+                let _ = s.session.set_identify(true);
+            }
+            if opts.cycle {
+                s.session.set_cycle_armed(true);
+            }
+            // A forwarded line is somebody pressing a key to see a
+            // colour, so it shows -- which is what the invocation would
+            // have done had it been the only instance.
+            let _ = s.session.show();
+        }
+    }
+
+    // The controls that keep state of their own have to be told, and the
+    // cards may have changed shape.
+    sync_from_session(hwnd, state);
+}
+
+/// Put the window back in step with a session something else has changed.
+fn sync_from_session(hwnd: HWND, state: &RefCell<State>) {
+    {
+        let Ok(s) = state.try_borrow() else { return };
+        for control in &s.controls {
+            let Kind::Slider(meter) = control.kind else { continue };
+            unsafe {
+                SendMessageW(
+                    control.hwnd,
+                    TBM_SETPOS,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(meter.position(&s.session) as isize)),
+                );
+            }
+        }
+    }
+    layout::place(hwnd, state);
+    refresh(hwnd);
 }
 
 /// Whether a `WM_SETTINGCHANGE` is one this window has to be rebuilt for.

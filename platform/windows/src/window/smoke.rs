@@ -26,15 +26,17 @@ use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATEN
 use windows::Win32::System::Threading::{
     GET_GUI_RESOURCES_FLAGS, GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
 };
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_COMMAND, WM_DISPLAYCHANGE,
-    WM_HSCROLL, WM_SETTINGCHANGE, WM_THEMECHANGED,
+    BN_CLICKED, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_COMMAND, WM_COPYDATA,
+    WM_DISPLAYCHANGE, WM_HSCROLL, WM_SETTINGCHANGE, WM_THEMECHANGED,
 };
 
 use whitescreen_core::Rgba;
 
 use super::*;
 use crate::cli::Options;
+use crate::single::COPYDATA_TAG;
 
 /// One test at a time.
 ///
@@ -348,6 +350,111 @@ fn rebuilding_the_monitor_list_leaks_no_windows() {
     }
     let grown = handles(GR_USEROBJECTS).saturating_sub(before);
     assert!(grown < 32, "rebuilding the list leaked {grown} window handles");
+}
+
+/// A forwarded command line reaches the window and does what it says.
+///
+/// The path a keybind takes: a second `whitescreen --color red --show`
+/// finds this window and hands it the arguments. Driven through the message
+/// rather than through `single::forward`, because what has to be proved is
+/// that the window's end of it works -- finding the window is Windows' job
+/// and needs two processes to test.
+#[test]
+fn a_forwarded_command_line_is_obeyed() {
+    let Some(window) = open() else { return };
+    settle(&window);
+
+    // A colour and a pattern, which is what a keybind usually carries.
+    forward_to(&window, &["--color", "red", "--pattern", "wedge", "--show"]);
+    {
+        let state = unsafe { &*window.state }.borrow();
+        assert_eq!(state.session.shared_color(), Rgba::new(255, 0, 0));
+        assert_eq!(state.session.fill(), whitescreen_core::Fill::Wedge);
+        assert!(state.session.is_showing(), "a forwarded line shows the overlays");
+    }
+
+    // And the other keybind.
+    forward_to(&window, &["--hide"]);
+    {
+        let state = unsafe { &*window.state }.borrow();
+        assert!(!state.session.is_showing(), "--hide takes them down");
+        // What was set stays set: --hide means stop, not reset.
+        assert_eq!(state.session.shared_color(), Rgba::new(255, 0, 0));
+    }
+
+    // Nonsense is dropped rather than acted on, and does not take the
+    // window with it.
+    forward_to(&window, &["--color", "octarine"]);
+    forward_to(&window, &["--what"]);
+    forward_to(&window, &[]);
+    settle(&window);
+    assert_eq!(
+        unsafe { &*window.state }.borrow().session.shared_color(),
+        Rgba::new(255, 0, 0),
+        "a line that will not parse changes nothing",
+    );
+}
+
+/// A message that is not ours is ignored.
+///
+/// `WM_COPYDATA` can come from any process on the desktop, so believing one
+/// without checking the tag would be reading another application's memory
+/// as a command line.
+#[test]
+fn copydata_from_somebody_else_is_ignored() {
+    let Some(window) = open() else { return };
+    settle(&window);
+    click(&window, ID_CHIP_FIRST + 2); // red
+    let before = unsafe { &*window.state }.borrow().session.shared_color();
+
+    let payload: Vec<u16> = "--color\tblue".encode_utf16().collect();
+    for tag in [0usize, 1, COPYDATA_TAG ^ 0xFFFF] {
+        let data = COPYDATASTRUCT {
+            dwData: tag,
+            cbData: std::mem::size_of_val(payload.as_slice()) as u32,
+            lpData: payload.as_ptr() as *mut _,
+        };
+        let answered = unsafe {
+            SendMessageW(
+                window.hwnd,
+                WM_COPYDATA,
+                Some(WPARAM(0)),
+                Some(LPARAM(&raw const data as isize)),
+            )
+        };
+        assert_eq!(answered.0, 0, "an untagged message should not be claimed");
+    }
+    // And one with no payload at all.
+    unsafe {
+        SendMessageW(window.hwnd, WM_COPYDATA, Some(WPARAM(0)), Some(LPARAM(0)));
+    }
+    settle(&window);
+
+    assert_eq!(
+        unsafe { &*window.state }.borrow().session.shared_color(),
+        before,
+        "nothing but our own message may change the colour",
+    );
+}
+
+/// Hand the window a command line the way a second instance would.
+fn forward_to(window: &ControlWindow, args: &[&str]) {
+    let joined = args.join("\t");
+    let wide: Vec<u16> = joined.encode_utf16().collect();
+    let data = COPYDATASTRUCT {
+        dwData: COPYDATA_TAG,
+        cbData: std::mem::size_of_val(wide.as_slice()) as u32,
+        lpData: wide.as_ptr() as *mut _,
+    };
+    unsafe {
+        SendMessageW(
+            window.hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&raw const data as isize)),
+        );
+    }
+    settle(window);
 }
 
 /// A colour reaches the screens as the chips set it.

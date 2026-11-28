@@ -48,6 +48,8 @@ mod power;
 #[cfg(windows)]
 mod session;
 #[cfg(windows)]
+mod single;
+#[cfg(windows)]
 mod theme;
 #[cfg(windows)]
 mod window;
@@ -66,6 +68,8 @@ pub use overlay::{Overlay, OverlayEvent};
 pub use power::KeepAwake;
 #[cfg(windows)]
 pub use session::Session;
+#[cfg(windows)]
+pub use single::{claim as claim_instance, forward, raise};
 #[cfg(windows)]
 pub use window::ControlWindow;
 
